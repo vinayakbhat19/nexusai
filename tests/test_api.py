@@ -1,0 +1,160 @@
+"""Unit and integration tests for FastAPI backend endpoints."""
+
+import io
+
+import pytest
+from starlette.testclient import TestClient
+
+from nexusai.api.app import app
+
+
+@pytest.fixture
+def client():
+    return TestClient(app)
+
+
+def test_api_health(client: TestClient):
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "healthy"
+    assert "version" in data
+    assert "vector_store" in data
+
+
+def test_api_serves_frontend(client: TestClient):
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "NexusAI" in resp.text
+
+
+def test_api_config(client: TestClient):
+    resp = client.get("/config")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "app_name" in data
+    assert "chunk_size" in data
+
+
+def test_api_upload_document(client: TestClient):
+    file_content = b"NexusAI FastAPI integration test document."
+    files = {"file": ("test_doc.txt", io.BytesIO(file_content), "text/plain")}
+
+    resp = client.post("/api/documents/upload", files=files)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["filename"] == "test_doc.txt"
+    assert data["chunks_indexed"] >= 1
+    assert data["status"] == "indexed"
+
+
+def test_api_list_documents(client: TestClient):
+    resp = client.get("/api/documents")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "total_vectors" in data
+
+
+def test_api_rag_query(client: TestClient):
+    payload = {
+        "query": "What is NexusAI?",
+        "top_k": 3,
+        "verify_evidence": True,
+        "preferred_provider": "mock",
+    }
+    resp = client.post("/api/rag/query", json=payload)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "answer" in data
+    assert "citations" in data
+    assert "abstained" in data
+
+
+def test_api_agent_run(client: TestClient):
+    payload = {"task": "Calculate 15 * 3", "max_iterations": 3}
+    resp = client.post("/api/agent/run", json=payload)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "output" in data
+    assert "steps" in data
+
+
+def test_api_tools_list_and_execute(client: TestClient):
+    # List tools
+    resp_list = client.get("/api/tools")
+    assert resp_list.status_code == 200
+    tools = resp_list.json()
+    assert len(tools) >= 4
+    tool_names = [t["function"]["name"] for t in tools]
+    assert "calculator" in tool_names
+
+    # Execute calculator
+    exec_payload = {"name": "calculator", "arguments": {"expression": "20 + 30"}}
+    resp_exec = client.post("/api/tools/execute", json=exec_payload)
+    assert resp_exec.status_code == 200
+    result = resp_exec.json()
+    assert result["success"] is True
+    assert result["output"] == 50
+
+
+def test_api_models_route(client: TestClient):
+    resp = client.get("/api/models/route?task=Summarize%20the%20quarterly%20financials")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["task_type"] == "summarization"
+    assert "selected_provider" in data
+    assert "reason" in data
+
+
+def test_api_eval(client: TestClient):
+    resp = client.get("/api/eval?top_k=2")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "total_samples" in data
+    assert "mean_recall" in data
+    assert "abstention_accuracy" in data
+
+
+def test_api_stream_rag(client: TestClient):
+    payload = {
+        "query": "What is NexusAI?",
+        "top_k": 2,
+        "preferred_provider": "mock",
+    }
+    resp = client.post("/api/rag/stream", json=payload)
+    assert resp.status_code == 200
+    assert "text/event-stream" in resp.headers["content-type"]
+    text = resp.text
+    assert "data:" in text
+    assert '"event": "done"' in text
+
+
+def test_api_stream_agent(client: TestClient):
+    payload = {"task": "Calculate 10 + 20", "max_iterations": 2}
+    resp = client.post("/api/agent/stream", json=payload)
+    assert resp.status_code == 200
+    assert "text/event-stream" in resp.headers["content-type"]
+    text = resp.text
+    assert "data:" in text
+    assert '"event": "final"' in text
+
+
+def test_api_documents_list_details_and_delete(client: TestClient):
+    # Upload doc
+    files = {"file": ("stream_doc.txt", io.BytesIO(b"Document content for deletion test."), "text/plain")}
+    up_resp = client.post("/api/documents/upload", files=files)
+    assert up_resp.status_code == 200
+
+    # List documents
+    list_resp = client.get("/api/documents")
+    assert list_resp.status_code == 200
+    data = list_resp.json()
+    assert "total_documents" in data
+    assert "documents" in data
+    assert len(data["documents"]) >= 1
+
+    doc_id = data["documents"][0]["document_id"]
+    # Delete document
+    del_resp = client.delete(f"/api/documents/{doc_id}")
+    assert del_resp.status_code == 200
+    assert del_resp.json()["status"] == "deleted"

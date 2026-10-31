@@ -1,0 +1,99 @@
+"""Centralized configuration for NexusAI using Pydantic Settings."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Application-wide settings with environment variable overrides and validation."""
+
+    model_config = SettingsConfigDict(
+        env_file=(".env", "../.env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # General Application
+    app_name: str = Field(default="NexusAI", description="Application name")
+    environment: str = Field(default="development", description="Runtime environment")
+    debug: bool = Field(default=False, description="Enable debug logging and diagnostics")
+    log_level: str = Field(default="INFO", description="Logging level")
+    data_dir: Path = Field(default=Path("./data"), description="Base directory for data storage")
+
+    # Vector Storage & Search
+    vector_store_backend: str = Field(default="qdrant", description="Vector store backend ('qdrant' or 'in_memory')")
+    vector_store_path: Path = Field(default=Path("./data/qdrant"), description="Persistent vector store path")
+    collection_name: str = Field(default="nexusai_documents", description="Qdrant collection name")
+    similarity_top_k: int = Field(default=5, ge=1, le=50, description="Top-k retrieved passages")
+    similarity_threshold: float = Field(default=0.4, ge=0.0, le=1.0, description="Minimum similarity score")
+    hybrid_alpha: float = Field(
+        default=0.6, ge=0.0, le=1.0, description="Weight for dense retrieval in hybrid search (1-alpha for BM25)"
+    )
+    rrf_k: int = Field(default=60, ge=1, description="Reciprocal Rank Fusion constant")
+    enable_reranker: bool = Field(default=False, description="Whether to apply secondary reranking")
+
+    # Document Ingestion & Chunking
+    chunk_size: int = Field(default=500, ge=50, le=4000, description="Target chunk size in characters")
+    chunk_overlap: int = Field(default=50, ge=0, le=1000, description="Chunk overlap in characters")
+    max_file_size_mb: int = Field(default=25, ge=1, le=200, description="Maximum allowed file size in MB")
+    supported_extensions: list[str] = Field(
+        default=[".pdf", ".txt", ".md", ".docx", ".csv"], description="Supported document extensions for ingestion"
+    )
+
+    # Embeddings
+    embedding_provider: str = Field(default="local", description="Embedding provider ('local' or 'openai')")
+    local_embedding_model: str = Field(default="BAAI/bge-small-en-v1.5", description="Local fastembed/hf model")
+    embedding_dimension: int = Field(default=384, description="Embedding vector dimension")
+
+    # LLM Providers & Keys
+    ollama_base_url: str = Field(default="http://localhost:11434", description="Ollama API base URL")
+    default_ollama_model: str = Field(default="llama3.2:latest", description="Default local Ollama model")
+    gemini_api_key: Optional[str] = Field(default=None, description="Google Gemini API key")
+    default_gemini_model: str = Field(default="gemini-1.5-flash", description="Default Gemini model")
+    openai_api_key: Optional[str] = Field(default=None, description="OpenAI API key")
+    default_openai_model: str = Field(default="gpt-4o-mini", description="Default OpenAI model")
+
+    # Routing Defaults
+    default_provider: str = Field(default="ollama", description="Default LLM provider")
+    fallback_provider: Optional[str] = Field(default="mock", description="Fallback LLM provider if primary fails")
+    routing_policy: str = Field(default="rule_based", description="Model routing policy")
+
+    # Tool Execution Limits & Security
+    allowed_repo_root: Path = Field(default=Path("."), description="Restricted root path for codebase search")
+    allowed_data_dir: Path = Field(default=Path("./data"), description="Restricted directory for CSV tools")
+    tool_timeout_seconds: int = Field(default=30, ge=1, le=120, description="Tool execution timeout in seconds")
+    max_tool_iterations: int = Field(default=5, ge=1, le=15, description="Max agent loop tool iterations")
+
+    # API & Frontend
+    api_host: str = Field(default="0.0.0.0", description="FastAPI host")
+    api_port: int = Field(default=8000, description="FastAPI port")
+    cors_origins: list[str] = Field(
+        default=["http://localhost:3000", "http://localhost:5173"], description="Allowed CORS origins"
+    )
+
+    def masked_dict(self) -> Dict[str, Any]:
+        """Return configuration dictionary with sensitive API keys safely masked."""
+        data = self.model_dump()
+        for key in ["gemini_api_key", "openai_api_key"]:
+            val = data.get(key)
+            if val:
+                data[key] = f"{val[:3]}...{val[-3:]}" if len(val) > 6 else "***"
+        return data
+
+
+@lru_cache()
+def get_settings() -> Settings:
+    """Retrieve cached global settings instance."""
+    return Settings()
+
+
+def reset_settings() -> Settings:
+    """Clear settings cache and re-evaluate environment configuration."""
+    get_settings.cache_clear()
+    return get_settings()

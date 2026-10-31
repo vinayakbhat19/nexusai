@@ -1,0 +1,33 @@
+version: "3.8"
+
+services:
+  nexusai:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: nexusai-platform
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - ENVIRONMENT=production
+      - LOG_LEVEL=INFO
+      - VECTOR_STORE_BACKEND=qdrant
+      - VECTOR_STORE_PATH=/app/data/qdrant
+      - OLLAMA_BASE_URL=http://host.docker.internal:11434
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - DEFAULT_PROVIDER=${DEFAULT_PROVIDER:-ollama}
+      - FALLBACK_PROVIDER=mock
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  nexusai_data:
+

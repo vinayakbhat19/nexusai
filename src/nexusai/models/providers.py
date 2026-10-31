@@ -1,0 +1,360 @@
+"""Multi-model gateway supporting Ollama, Gemini, OpenAI, and Mock providers."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+import urllib.error
+import urllib.request
+from abc import ABC, abstractmethod
+from typing import Any, Callable, Dict, List, Optional
+
+from nexusai.config import get_settings
+from nexusai.schemas import ChatMessage, MessageRole, ModelProvider, ModelResponse
+
+logger = logging.getLogger(__name__)
+
+
+class ProviderError(Exception):
+    """Raised when an LLM provider invocation fails."""
+
+    def __init__(self, message: str, provider: ModelProvider, status_code: Optional[int] = None) -> None:
+        super().__init__(f"[{provider.value.upper()}] {message}")
+        self.provider = provider
+        self.status_code = status_code
+
+
+class BaseLLM(ABC):
+    """Abstract interface for large language model providers."""
+
+    @property
+    @abstractmethod
+    def provider(self) -> ModelProvider:
+        """The identifier of the provider."""
+        pass
+
+    @property
+    @abstractmethod
+    def default_model(self) -> str:
+        """The default model name for this provider."""
+        pass
+
+    @abstractmethod
+    def chat(self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any) -> ModelResponse:
+        """Perform conversational chat completion."""
+        pass
+
+    def generate(self, prompt: str, model: Optional[str] = None, **kwargs: Any) -> str:
+        """Generate completion for a single text prompt."""
+        response = self.chat([ChatMessage(role=MessageRole.USER, content=prompt)], model=model, **kwargs)
+        return response.content
+
+
+class MockLLM(BaseLLM):
+    """Deterministic mock model provider for automated tests and offline development."""
+
+    def __init__(
+        self,
+        default_response: str = "Mock response from NexusAI.",
+        custom_responder: Optional[Callable[[List[ChatMessage]], str | ModelResponse]] = None,
+        model_name: str = "mock-model-v1",
+    ) -> None:
+        self.default_response = default_response
+        self.custom_responder = custom_responder
+        self._model_name = model_name
+        self.call_history: List[List[ChatMessage]] = []
+
+    @property
+    def provider(self) -> ModelProvider:
+        return ModelProvider.MOCK
+
+    @property
+    def default_model(self) -> str:
+        return self._model_name
+
+    def chat(self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any) -> ModelResponse:
+        self.call_history.append(messages)
+        start_time = time.perf_counter()
+
+        if self.custom_responder:
+            result = self.custom_responder(messages)
+            if isinstance(result, ModelResponse):
+                return result
+            content = str(result)
+        else:
+            last_text = messages[-1].content if messages else ""
+            # If prompt has RAG context with [Source N], extract the relevant passage for an evidence-grounded answer
+            rag_context_text = None
+            for m in messages:
+                if "Context:" in m.content and "[Source " in m.content:
+                    rag_context_text = m.content
+                    break
+
+            if rag_context_text:
+                blocks = re.findall(r"\[Source (\d+):[^\]]*\]\n(.*?)(?=\n\n\[Source|\Z)", rag_context_text, re.DOTALL)
+                if blocks:
+                    excerpts = []
+                    for src_num, body in blocks[:3]:
+                        clean_body = body.strip().replace("\n", " ")
+                        if len(clean_body) > 220:
+                            clean_body = clean_body[:220].rstrip() + "..."
+                        excerpts.append(f"{clean_body} [Source {src_num}]")
+                    content = "Based on the retrieved document evidence:\n\n" + "\n\n".join(excerpts)
+                else:
+                    content = self.default_response
+            elif last_text:
+                content = f"{self.default_response} (Echo: {last_text[:40]}...)"
+            else:
+                content = self.default_response
+
+        latency_ms = (time.perf_counter() - start_time) * 1000
+        return ModelResponse(
+            content=content,
+            model=model or self.default_model,
+            provider=self.provider,
+            usage={
+                "prompt_tokens": sum(len(m.content.split()) for m in messages),
+                "completion_tokens": len(content.split()),
+            },
+            latency_ms=round(latency_ms, 2),
+        )
+
+
+class OllamaProvider(BaseLLM):
+    """Local inference provider communicating with an Ollama daemon."""
+
+    def __init__(self, base_url: Optional[str] = None, default_model: Optional[str] = None) -> None:
+        settings = get_settings()
+        self.base_url = (base_url or settings.ollama_base_url).rstrip("/")
+        self._default_model = default_model or settings.default_ollama_model
+
+    @property
+    def provider(self) -> ModelProvider:
+        return ModelProvider.OLLAMA
+
+    @property
+    def default_model(self) -> str:
+        return self._default_model
+
+    def chat(self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any) -> ModelResponse:
+        target_model = model or self.default_model
+        endpoint = f"{self.base_url}/api/chat"
+
+        payload = {
+            "model": target_model,
+            "messages": [{"role": m.role.value, "content": m.content} for m in messages],
+            "stream": False,
+            "options": {
+                "temperature": kwargs.get("temperature", 0.7),
+            },
+        }
+
+        start_time = time.perf_counter()
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(endpoint, data=data, headers={"Content-Type": "application/json"})
+
+        try:
+            with urllib.request.urlopen(req, timeout=get_settings().tool_timeout_seconds) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+                latency_ms = (time.perf_counter() - start_time) * 1000
+
+                content = result.get("message", {}).get("content", "")
+                prompt_eval_count = result.get("prompt_eval_count", 0)
+                eval_count = result.get("eval_count", 0)
+
+                return ModelResponse(
+                    content=content,
+                    model=target_model,
+                    provider=self.provider,
+                    usage={"prompt_tokens": prompt_eval_count, "completion_tokens": eval_count},
+                    latency_ms=round(latency_ms, 2),
+                    raw=result,
+                )
+        except urllib.error.URLError as e:
+            raise ProviderError(f"Connection to Ollama failed at {self.base_url}: {e.reason}", self.provider) from e
+        except Exception as e:
+            raise ProviderError(f"Ollama execution error: {str(e)}", self.provider) from e
+
+
+class GeminiProvider(BaseLLM):
+    """Google Gemini cloud model provider."""
+
+    def __init__(self, api_key: Optional[str] = None, default_model: Optional[str] = None) -> None:
+        settings = get_settings()
+        self.api_key = api_key or settings.gemini_api_key
+        self._default_model = default_model or settings.default_gemini_model
+
+    @property
+    def provider(self) -> ModelProvider:
+        return ModelProvider.GEMINI
+
+    @property
+    def default_model(self) -> str:
+        return self._default_model
+
+    def chat(self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any) -> ModelResponse:
+        if not self.api_key:
+            raise ProviderError("Gemini API key is not configured.", self.provider)
+
+        target_model = model or self.default_model
+        endpoint = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent?key={self.api_key}"
+        )
+
+        # Convert ChatMessages to Gemini contents structure
+        contents = []
+        for m in messages:
+            role = "user" if m.role in (MessageRole.USER, MessageRole.SYSTEM) else "model"
+            contents.append({"role": role, "parts": [{"text": m.content}]})
+
+        payload = {"contents": contents}
+        start_time = time.perf_counter()
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(endpoint, data=data, headers={"Content-Type": "application/json"})
+
+        try:
+            with urllib.request.urlopen(req, timeout=get_settings().tool_timeout_seconds) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+                latency_ms = (time.perf_counter() - start_time) * 1000
+
+                candidates = result.get("candidates", [])
+                content = ""
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    if parts:
+                        content = parts[0].get("text", "")
+
+                usage_meta = result.get("usageMetadata", {})
+                return ModelResponse(
+                    content=content,
+                    model=target_model,
+                    provider=self.provider,
+                    usage={
+                        "prompt_tokens": usage_meta.get("promptTokenCount", 0),
+                        "completion_tokens": usage_meta.get("candidatesTokenCount", 0),
+                    },
+                    latency_ms=round(latency_ms, 2),
+                    raw=result,
+                )
+        except urllib.error.HTTPError as e:
+            error_body = e.read().decode("utf-8", errors="replace")
+            raise ProviderError(f"HTTP {e.code}: {error_body}", self.provider, status_code=e.code) from e
+        except Exception as e:
+            raise ProviderError(f"Gemini execution error: {str(e)}", self.provider) from e
+
+
+class OpenAIProvider(BaseLLM):
+    """OpenAI cloud model provider."""
+
+    def __init__(self, api_key: Optional[str] = None, default_model: Optional[str] = None) -> None:
+        settings = get_settings()
+        self.api_key = api_key or settings.openai_api_key
+        self._default_model = default_model or settings.default_openai_model
+
+    @property
+    def provider(self) -> ModelProvider:
+        return ModelProvider.OPENAI
+
+    @property
+    def default_model(self) -> str:
+        return self._default_model
+
+    def chat(self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any) -> ModelResponse:
+        if not self.api_key:
+            raise ProviderError("OpenAI API key is not configured.", self.provider)
+
+        target_model = model or self.default_model
+        endpoint = "https://api.openai.com/v1/chat/completions"
+
+        payload = {
+            "model": target_model,
+            "messages": [{"role": m.role.value, "content": m.content} for m in messages],
+            "temperature": kwargs.get("temperature", 0.7),
+        }
+
+        start_time = time.perf_counter()
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint,
+            data=data,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"},
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=get_settings().tool_timeout_seconds) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+                latency_ms = (time.perf_counter() - start_time) * 1000
+
+                choice = result["choices"][0]
+                content = choice["message"].get("content", "")
+                usage = result.get("usage", {})
+
+                return ModelResponse(
+                    content=content,
+                    model=target_model,
+                    provider=self.provider,
+                    usage={
+                        "prompt_tokens": usage.get("prompt_tokens", 0),
+                        "completion_tokens": usage.get("completion_tokens", 0),
+                    },
+                    latency_ms=round(latency_ms, 2),
+                    raw=result,
+                )
+        except urllib.error.HTTPError as e:
+            error_body = e.read().decode("utf-8", errors="replace")
+            raise ProviderError(f"HTTP {e.code}: {error_body}", self.provider, status_code=e.code) from e
+        except Exception as e:
+            raise ProviderError(f"OpenAI execution error: {str(e)}", self.provider) from e
+
+
+class ModelGateway:
+    """Dispatches chat completions to supported providers with automatic fallback."""
+
+    def __init__(self, default_provider: Optional[ModelProvider] = None) -> None:
+        settings = get_settings()
+        self.default_provider = default_provider or ModelProvider(settings.default_provider)
+        self.fallback_provider = ModelProvider(settings.fallback_provider) if settings.fallback_provider else None
+
+        self._providers: Dict[ModelProvider, BaseLLM] = {
+            ModelProvider.MOCK: MockLLM(),
+            ModelProvider.OLLAMA: OllamaProvider(),
+            ModelProvider.GEMINI: GeminiProvider(),
+            ModelProvider.OPENAI: OpenAIProvider(),
+        }
+
+    def register_provider(self, provider: ModelProvider, client: BaseLLM) -> None:
+        """Register or override a model provider instance."""
+        self._providers[provider] = client
+
+    def get_provider(self, provider: ModelProvider) -> BaseLLM:
+        """Retrieve client instance for a provider."""
+        client = self._providers.get(provider)
+        if not client:
+            raise ValueError(f"Provider '{provider.value}' is not supported or registered.")
+        return client
+
+    def chat(
+        self,
+        messages: List[ChatMessage],
+        provider: Optional[ModelProvider] = None,
+        model: Optional[str] = None,
+        allow_fallback: bool = True,
+        **kwargs: Any,
+    ) -> ModelResponse:
+        """Send chat messages to target provider with graceful fallback on failure."""
+        target_provider = provider or self.default_provider
+        client = self.get_provider(target_provider)
+
+        try:
+            return client.chat(messages, model=model, **kwargs)
+        except ProviderError as e:
+            if allow_fallback and self.fallback_provider and self.fallback_provider != target_provider:
+                logger.warning(
+                    f"Primary provider '{target_provider.value}' failed ({e}). "
+                    f"Falling back to '{self.fallback_provider.value}'."
+                )
+                fallback_client = self.get_provider(self.fallback_provider)
+                return fallback_client.chat(messages, model=model, **kwargs)
+            raise
