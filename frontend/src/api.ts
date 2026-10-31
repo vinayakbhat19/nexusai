@@ -1,9 +1,12 @@
 import {
   AgentResponse,
   BenchmarkReport,
+  ComprehensiveBenchmarkReport,
+  DocumentChunk,
   DocumentsListResponse,
   HealthStatus,
   RAGResponse,
+  RetrievalExplorationResponse,
   RoutingDecision,
   ToolResult,
 } from "./types";
@@ -116,6 +119,39 @@ export async function routeTask(task: string): Promise<RoutingDecision> {
 export async function runBenchmark(topK: number = 3): Promise<BenchmarkReport> {
   const res = await fetch(`${BASE_URL}/api/eval?top_k=${topK}`);
   if (!res.ok) throw new Error("Evaluation benchmark failed");
+  return res.json();
+}
+
+export async function fetchDocumentChunks(documentId: string): Promise<DocumentChunk[]> {
+  const res = await fetch(`${BASE_URL}/api/documents/${encodeURIComponent(documentId)}/chunks`);
+  if (!res.ok) throw new Error("Failed to fetch document chunks");
+  return res.json();
+}
+
+export async function exploreRetrieval(
+  query: string,
+  topK: number = 5,
+  mode: string = "hybrid"
+): Promise<RetrievalExplorationResponse> {
+  const params = new URLSearchParams({
+    query,
+    top_k: topK.toString(),
+    mode,
+  });
+  const res = await fetch(`${BASE_URL}/api/retrieval/explore?${params.toString()}`);
+  if (!res.ok) throw new Error("Retrieval exploration failed");
+  return res.json();
+}
+
+export async function fetchComprehensiveBenchmark(): Promise<ComprehensiveBenchmarkReport> {
+  const res = await fetch(`${BASE_URL}/api/benchmark/report`);
+  if (!res.ok) throw new Error("Failed to fetch comprehensive benchmark report");
+  return res.json();
+}
+
+export async function fetchTools(): Promise<any[]> {
+  const res = await fetch(`${BASE_URL}/api/tools`);
+  if (!res.ok) throw new Error("Failed to fetch registered tools");
   return res.json();
 }
 

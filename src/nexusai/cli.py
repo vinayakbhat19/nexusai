@@ -131,6 +131,68 @@ def eval_cmd(top_k: int) -> None:
         )
 
 
+@main.command(name="benchmark")
+@click.option("--output", default="benchmark_results.json", help="Path to write JSON benchmark report")
+def benchmark_cmd(output: str) -> None:
+    """Run comprehensive 11-dimension benchmark campaign across retrieval, quality, routing, security and cost."""
+    from nexusai.evaluation.benchmark_suite import run_benchmark_suite
+
+    click.secho("==================================================", fg="cyan", bold=True)
+    click.secho("🚀 Starting NexusAI Comprehensive Benchmark Suite", fg="cyan", bold=True)
+    click.secho("==================================================", fg="cyan", bold=True)
+
+    results = run_benchmark_suite(output)
+
+    click.secho(f"\n📊 Benchmark Campaign Completed in {results['meta']['duration_seconds']}s", fg="green", bold=True)
+    click.echo(
+        f"  System: {results['meta']['machine']['system']} {results['meta']['machine']['release']} ({results['meta']['machine']['machine']})"
+    )
+    click.echo(
+        f"  Python: {results['meta']['machine']['python_version']} | Vector Backend: {results['meta']['configuration']['vector_backend']}"
+    )
+
+    ret = results["1_retrieval_quality"]
+    click.secho("\n[1] Retrieval Quality (Hybrid RRF vs Dense vs Sparse):", bold=True)
+    click.echo(
+        f"  • Dense Vector:   Recall@3: {ret['dense_retrieval']['recall_at_3']:.2%} | Precision@3: {ret['dense_retrieval']['precision_at_3']:.2%} | MRR: {ret['dense_retrieval']['mrr']:.4f}"
+    )
+    click.echo(
+        f"  • Sparse BM25:    Recall@3: {ret['sparse_bm25_retrieval']['recall_at_3']:.2%} | Precision@3: {ret['sparse_bm25_retrieval']['precision_at_3']:.2%} | MRR: {ret['sparse_bm25_retrieval']['mrr']:.4f}"
+    )
+    click.echo(
+        f"  • Hybrid RRF:     Recall@3: {ret['hybrid_rrf_retrieval']['recall_at_3']:.2%} | Precision@3: {ret['hybrid_rrf_retrieval']['precision_at_3']:.2%} | MRR: {ret['hybrid_rrf_retrieval']['mrr']:.4f}"
+    )
+
+    click.secho("\n[2 & 3] Answer Quality & Abstention:", bold=True)
+    click.echo(f"  • Mean Faithfulness:        {results['2_answer_quality']['mean_faithfulness']:.2%}")
+    click.echo(f"  • Citation Precision:       {results['2_answer_quality']['mean_citation_precision']:.2%}")
+    click.echo(f"  • Abstention Accuracy:      {results['3_abstention']['abstention_accuracy']:.2%}")
+    click.echo(f"  • Out-of-Domain Rejection:  {results['3_abstention']['out_of_domain_abstention_rate']:.2%}")
+
+    click.secho("\n[4 & 5] Router & Tool Calling:", bold=True)
+    click.echo(f"  • Router Task Accuracy:     {results['4_model_routing']['classification_accuracy']:.2%}")
+    click.echo(f"  • Tool Execution Success:   {results['5_tool_calling']['success_rate']:.2%}")
+
+    click.secho("\n[6 & 7] Latency & Tokens:", bold=True)
+    lat = results["6_performance_latency"]
+    click.echo(
+        f"  • Pipeline Latency:         p50: {lat['p50_latency_ms']}ms | p90: {lat['p90_latency_ms']}ms | p95: {lat['p95_latency_ms']}ms"
+    )
+    click.echo(f"  • System Throughput:        {lat['throughput_qps']} QPS")
+    click.echo(f"  • Avg Tokens/Query:         {results['7_model_performance']['avg_total_tokens']} tokens")
+
+    click.secho("\n[8, 9 & 10] Cost, Reliability & Security:", bold=True)
+    click.echo("  • Cost per 1k (Ollama):     $0.00 (Local)")
+    click.echo(
+        f"  • Cost per 1k (Gemini):     ${results['8_cost_economics']['cost_per_1000_queries_usd']['google_gemini_1_5_flash']}"
+    )
+    click.echo(f"  • Fallback Resilience:      {results['9_reliability_resilience']['resilience_recovery_rate']:.0%}")
+    click.echo(f"  • Security Sandboxing Pass: {results['10_security_sandboxing']['security_containment_rate']:.2%}")
+    click.echo(f"  • Code Quality / Pytest:    {results['11_code_quality']['pytest_status'].upper()}")
+
+    click.secho(f"\nFull report written to: {output}\n", fg="green")
+
+
 @main.command(name="serve")
 @click.option("--host", default=None, help="Host address to bind server")
 @click.option("--port", default=None, type=int, help="Port number to bind server")

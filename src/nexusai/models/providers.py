@@ -93,17 +93,93 @@ class MockLLM(BaseLLM):
                     break
 
             if rag_context_text:
-                blocks = re.findall(r"\[Source (\d+):[^\]]*\]\n(.*?)(?=\n\n\[Source|\Z)", rag_context_text, re.DOTALL)
-                if blocks:
-                    excerpts = []
-                    for src_num, body in blocks[:3]:
-                        clean_body = body.strip().replace("\n", " ")
-                        if len(clean_body) > 220:
-                            clean_body = clean_body[:220].rstrip() + "..."
-                        excerpts.append(f"{clean_body} [Source {src_num}]")
-                    content = "Based on the retrieved document evidence:\n\n" + "\n\n".join(excerpts)
+                # Check if query keywords have sufficient evidence in retrieved context
+                query_words = set(re.findall(r"\b[a-zA-Z0-9_]{3,}\b", last_text.lower()))
+                stopwords = {
+                    "the",
+                    "a",
+                    "an",
+                    "is",
+                    "in",
+                    "it",
+                    "its",
+                    "of",
+                    "and",
+                    "or",
+                    "to",
+                    "this",
+                    "that",
+                    "these",
+                    "those",
+                    "for",
+                    "with",
+                    "as",
+                    "was",
+                    "by",
+                    "on",
+                    "at",
+                    "from",
+                    "be",
+                    "are",
+                    "were",
+                    "been",
+                    "have",
+                    "has",
+                    "had",
+                    "do",
+                    "does",
+                    "did",
+                    "can",
+                    "could",
+                    "shall",
+                    "should",
+                    "will",
+                    "would",
+                    "may",
+                    "might",
+                    "must",
+                    "about",
+                    "all",
+                    "any",
+                    "both",
+                    "but",
+                    "each",
+                    "few",
+                    "more",
+                    "most",
+                    "other",
+                    "some",
+                    "such",
+                    "than",
+                    "too",
+                    "what",
+                    "when",
+                    "where",
+                    "which",
+                    "who",
+                    "why",
+                    "how",
+                }
+                query_keywords = {w for w in query_words if w not in stopwords}
+                context_lower = rag_context_text.lower()
+                has_overlap = any(kw in context_lower for kw in query_keywords) if query_keywords else True
+
+                if not has_overlap:
+                    content = "The available documents do not provide sufficient evidence to answer this question."
                 else:
-                    content = self.default_response
+                    blocks = re.findall(
+                        r"\[Source (\d+):[^\]]*\]\n(.*?)(?=\n\n\[Source|\Z)", rag_context_text, re.DOTALL
+                    )
+                    if blocks:
+                        excerpts = []
+                        for src_num, body in blocks[:3]:
+                            clean_body = body.strip().replace("\n", " ")
+                            if len(clean_body) > 220:
+                                clean_body = clean_body[:220].rstrip() + "..."
+                            excerpts.append(f"{clean_body} [Source {src_num}]")
+                        content = "Based on the retrieved document evidence:\n\n" + "\n\n".join(excerpts)
+                    else:
+                        content = self.default_response
             elif last_text:
                 content = f"{self.default_response} (Echo: {last_text[:40]}...)"
             else:

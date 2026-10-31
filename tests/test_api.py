@@ -154,7 +154,30 @@ def test_api_documents_list_details_and_delete(client: TestClient):
     assert len(data["documents"]) >= 1
 
     doc_id = data["documents"][0]["document_id"]
+
+    # Inspect document chunks
+    chunks_resp = client.get(f"/api/documents/{doc_id}/chunks")
+    assert chunks_resp.status_code == 200
+    assert isinstance(chunks_resp.json(), list)
+
     # Delete document
     del_resp = client.delete(f"/api/documents/{doc_id}")
     assert del_resp.status_code == 200
     assert del_resp.json()["status"] == "deleted"
+
+
+def test_api_retrieval_explore(client: TestClient):
+    resp = client.get("/api/retrieval/explore?query=NexusAI&top_k=3&mode=hybrid")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["query"] == "NexusAI"
+    assert "results" in data
+    assert "latency_ms" in data
+
+
+def test_api_benchmark_report(client: TestClient):
+    resp = client.get("/api/benchmark/report")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "1_retrieval_quality" in data
+    assert "meta" in data

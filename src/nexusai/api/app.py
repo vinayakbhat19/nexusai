@@ -166,6 +166,43 @@ def create_app(vector_store: Optional[QdrantVectorStore] = None) -> FastAPI:
         retriever.delete_document(document_id)
         return {"status": "deleted", "document_id": document_id}
 
+    @app.get("/api/documents/{document_id}/chunks", tags=["Documents"])
+    def get_document_chunks(document_id: str) -> List[Dict[str, Any]]:
+        """Retrieve all individual indexed chunks for a specific document ID."""
+        all_chunks = vector_store.get_all_chunks()
+        doc_chunks = [
+            c.model_dump()
+            for c in all_chunks
+            if c.document_id == document_id or c.metadata.get("parent_doc_id") == document_id
+        ]
+        return doc_chunks
+
+    @app.get("/api/retrieval/explore", tags=["Retrieval"])
+    def explore_retrieval(
+        query: str = Query(..., description="Query to test retrieval for"),
+        top_k: int = Query(default=5, ge=1, le=20),
+        mode: str = Query(default="hybrid", description="Retrieval mode: 'dense', 'sparse', or 'hybrid'"),
+    ) -> Dict[str, Any]:
+        """Perform technical retrieval inspection returning chunks and scoring breakdown."""
+        import time
+
+        t0 = time.perf_counter()
+        if mode == "dense":
+            results = vector_store.search(query, top_k=top_k)
+        elif mode == "sparse":
+            results = retriever.bm25_index.search(query, top_k=top_k)
+        else:
+            results = retriever.retrieve(query, top_k=top_k, use_hybrid=True)
+        latency_ms = (time.perf_counter() - t0) * 1000
+        return {
+            "query": query,
+            "mode": mode,
+            "top_k": top_k,
+            "latency_ms": round(latency_ms, 2),
+            "total_retrieved": len(results),
+            "results": [r.model_dump() for r in results],
+        }
+
     @app.post("/api/rag/query", response_model=RAGResponse, tags=["RAG"])
     def query_rag(req: QueryRequest) -> RAGResponse:
         """Run document-grounded RAG query with source citations and evidence verification."""
@@ -268,6 +305,21 @@ def create_app(vector_store: Optional[QdrantVectorStore] = None) -> FastAPI:
             "mean_latency_ms": report.mean_latency_ms,
             "sample_details": report.sample_details,
         }
+
+    @app.get("/api/benchmark/report", tags=["Evaluation"])
+    def get_benchmark_report() -> Dict[str, Any]:
+        """Retrieve the complete 11-dimension benchmark report from file or runner."""
+        report_path = Path("benchmark_results.json")
+        if report_path.is_file():
+            try:
+                with report_path.open("r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception as e:
+                logger.warning(f"Failed to read benchmark_results.json: {e}")
+
+        from nexusai.evaluation.benchmark_suite import run_benchmark_suite
+
+        return run_benchmark_suite(str(report_path))
 
     # Mount static frontend production build if available
     dist_dir = Path(__file__).resolve().parent.parent.parent.parent / "frontend" / "dist"

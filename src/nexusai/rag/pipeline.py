@@ -174,7 +174,7 @@ class RAGPipeline:
         answer = model_resp.content.strip()
 
         # Check if the model itself abstained based on prompt instruction
-        abstained = "insufficient evidence" in answer.lower()
+        abstained = "insufficient evidence" in answer.lower() or "not provide sufficient evidence" in answer.lower()
 
         # 7. Extract citations
         citations = [] if abstained else self._extract_citations(answer, lookup)

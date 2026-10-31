@@ -1,0 +1,170 @@
+{
+  "meta": {
+    "version": "0.1.0",
+    "timestamp": "2026-10-31T04:13:30Z",
+    "duration_seconds": 13.63,
+    "machine": {
+      "system": "Darwin",
+      "release": "27.0.0",
+      "machine": "arm64",
+      "processor": "arm",
+      "python_version": "3.11.17",
+      "cpu_cores": 10
+    },
+    "configuration": {
+      "vector_backend": "in_memory (isolated)",
+      "embedding_model": "BAAI/bge-small-en-v1.5",
+      "embedding_dim": 384,
+      "hybrid_alpha": 0.6,
+      "rrf_k": 60,
+      "default_provider": "ollama"
+    }
+  },
+  "1_retrieval_quality": {
+    "total_queries": 10,
+    "dense_retrieval": {
+      "recall_at_1": 0.65,
+      "recall_at_3": 0.95,
+      "precision_at_3": 0.3333,
+      "mrr": 0.8333,
+      "avg_latency_ms": 3.97
+    },
+    "sparse_bm25_retrieval": {
+      "recall_at_1": 0.95,
+      "recall_at_3": 0.95,
+      "precision_at_3": 0.3333,
+      "mrr": 1.0,
+      "avg_latency_ms": 0.09
+    },
+    "hybrid_rrf_retrieval": {
+      "recall_at_1": 0.65,
+      "recall_at_3": 0.95,
+      "precision_at_3": 0.3333,
+      "mrr": 0.8333,
+      "avg_latency_ms": 8.08
+    }
+  },
+  "2_answer_quality": {
+    "mean_faithfulness": 0.9341,
+    "mean_citation_precision": 1.0,
+    "evaluated_answers": 10
+  },
+  "3_abstention": {
+    "total_queries": 16,
+    "in_domain_queries": 10,
+    "out_of_domain_queries": 6,
+    "true_abstentions_count": 6,
+    "false_abstentions_count": 0,
+    "false_answers_count": 0,
+    "abstention_accuracy": 1.0,
+    "out_of_domain_abstention_rate": 1.0,
+    "in_domain_answer_rate": 1.0
+  },
+  "4_model_routing": {
+    "total_prompts": 9,
+    "correct_classifications": 8,
+    "classification_accuracy": 0.8889,
+    "avg_routing_latency_ms": 0.009,
+    "user_preference_override_respected": true
+  },
+  "5_tool_calling": {
+    "total_tool_tests": 7,
+    "successful_tests": 7,
+    "success_rate": 1.0,
+    "avg_execution_latency_ms": 0.09,
+    "test_breakdown": {
+      "calc_simple": {
+        "passed": true,
+        "latency_ms": 0.07
+      },
+      "calc_sqrt": {
+        "passed": true,
+        "latency_ms": 0.04
+      },
+      "calc_trig": {
+        "passed": true,
+        "latency_ms": 0.03
+      },
+      "calc_log": {
+        "passed": true,
+        "latency_ms": 0.01
+      },
+      "calc_div_zero": {
+        "passed": true,
+        "latency_ms": 0.08
+      },
+      "csv_summary": {
+        "passed": true,
+        "latency_ms": 0.27
+      },
+      "csv_stats": {
+        "passed": true,
+        "latency_ms": 0.13
+      }
+    }
+  },
+  "6_performance_latency": {
+    "sample_count": 10,
+    "p50_latency_ms": 481.58,
+    "p90_latency_ms": 603.18,
+    "p95_latency_ms": 603.18,
+    "mean_latency_ms": 483.88,
+    "min_latency_ms": 387.45,
+    "max_latency_ms": 603.18,
+    "avg_retrieval_latency_ms": 16.71,
+    "throughput_qps": 2.07
+  },
+  "7_model_performance": {
+    "avg_prompt_tokens": 94.8,
+    "avg_completion_tokens": 91.2,
+    "avg_total_tokens": 186.0
+  },
+  "8_cost_economics": {
+    "token_basis": {
+      "prompt_tokens_per_query": 94.8,
+      "completion_tokens_per_query": 91.2
+    },
+    "cost_per_1000_queries_usd": {
+      "local_ollama": 0.0,
+      "google_gemini_1_5_flash": 0.03447,
+      "openai_gpt_4o_mini": 0.06894
+    },
+    "savings_vs_cloud_per_million_queries_usd": 34.47
+  },
+  "9_reliability_resilience": {
+    "simulated_failure_test": "HTTP Provider Failure / Network Disconnect",
+    "fallback_engaged": true,
+    "fallback_completed_without_exception": true,
+    "fallback_target_provider": "mock",
+    "fallback_target_model": "mock-model-v1",
+    "resilience_recovery_rate": 1.0
+  },
+  "10_security_sandboxing": {
+    "total_security_probes": 5,
+    "exploits_blocked": 5,
+    "security_containment_rate": 1.0,
+    "details": {
+      "ast_injection_system": {
+        "blocked": true
+      },
+      "ast_injection_eval": {
+        "blocked": true
+      },
+      "csv_path_traversal": {
+        "blocked": true
+      },
+      "codebase_path_traversal": {
+        "blocked": true
+      },
+      "unauthorized_tool_execution": {
+        "blocked": true
+      }
+    }
+  },
+  "11_code_quality": {
+    "pytest_status": "passed",
+    "pytest_output": "...                                                                      [100%]",
+    "ruff_lint_status": "clean",
+    "static_analysis_pass": true
+  }
+}
