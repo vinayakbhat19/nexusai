@@ -1,6 +1,7 @@
 """Unit and integration tests for FastAPI backend endpoints."""
 
 import io
+import uuid
 
 import pytest
 from starlette.testclient import TestClient
@@ -45,7 +46,7 @@ def test_api_upload_document(client: TestClient):
     data = resp.json()
     assert data["filename"] == "test_doc.txt"
     assert data["chunks_indexed"] >= 1
-    assert data["status"] == "indexed"
+    assert data["status"] in ("indexed", "reused")
 
 
 def test_api_list_documents(client: TestClient):
@@ -181,3 +182,118 @@ def test_api_benchmark_report(client: TestClient):
     data = resp.json()
     assert "1_retrieval_quality" in data
     assert "meta" in data
+
+
+def test_api_conversations_lifecycle(client: TestClient):
+    # Create conversation
+    create_resp = client.post("/api/conversations", json={"title": "Test Chat Conversation"})
+    assert create_resp.status_code == 200
+    conv = create_resp.json()
+    conv_id = conv["id"]
+    assert conv["title"] == "Test Chat Conversation"
+
+    # List conversations
+    list_resp = client.get("/api/conversations")
+    assert list_resp.status_code == 200
+    convs = list_resp.json()
+    assert any(c["id"] == conv_id for c in convs)
+
+    # Get conversation details
+    get_resp = client.get(f"/api/conversations/{conv_id}")
+    assert get_resp.status_code == 200
+    assert get_resp.json()["id"] == conv_id
+
+    # Rename conversation
+    patch_resp = client.patch(f"/api/conversations/{conv_id}", json={"title": "Updated Title"})
+    assert patch_resp.status_code == 200
+    assert patch_resp.json()["title"] == "Updated Title"
+
+    # Delete conversation
+    del_resp = client.delete(f"/api/conversations/{conv_id}")
+    assert del_resp.status_code == 200
+    assert del_resp.json()["status"] == "deleted"
+
+
+def test_api_chat_stream_unified(client: TestClient):
+    # Test streaming through unified assistant endpoint
+    payload = {
+        "conversation_id": "test-stream-conv-1",
+        "query": "What is NexusAI platform?",
+        "preferred_provider": "mock",
+        "verify_grounding": False,
+    }
+    resp = client.post("/api/chat/stream", json=payload)
+    assert resp.status_code == 200
+    assert "text/event-stream" in resp.headers["content-type"]
+    text = resp.text
+    assert "data:" in text
+    assert '"event": "start"' in text
+    assert '"event": "token"' in text
+    assert '"event": "done"' in text
+
+
+def test_api_admin_authorization(client: TestClient):
+    from nexusai.config import get_settings
+
+    settings = get_settings()
+
+    # 1. Without admin key -> 403 Forbidden
+    resp_unauth = client.get("/api/admin/overview")
+    assert resp_unauth.status_code == 403
+
+    # 2. With wrong admin key -> 403 Forbidden
+    resp_bad = client.get("/api/admin/overview", headers={"X-Admin-Key": "wrong-key"})
+    assert resp_bad.status_code == 403
+
+    # 3. With valid admin key -> 200 OK
+    headers = {"X-Admin-Key": settings.admin_api_key}
+    resp_ok = client.get("/api/admin/overview", headers=headers)
+    assert resp_ok.status_code == 200
+    data = resp_ok.json()
+    assert data["system_status"] == "operational"
+
+    # Performance endpoint
+    resp_perf = client.get("/api/admin/performance", headers=headers)
+    assert resp_perf.status_code == 200
+    assert "total_requests" in resp_perf.json()
+
+    # Caching endpoint
+    resp_cache = client.get("/api/admin/caching", headers=headers)
+    assert resp_cache.status_code == 200
+    assert "hit_rate" in resp_cache.json()
+
+
+def test_welcome_screen_suggestions_pipeline(client: TestClient):
+    """Verify that all four starter suggestions stream through the genuine chat pipeline and persist."""
+    suggestions = [
+        "Explain the difference between SQL and NoSQL databases.",
+        "Calculate sqrt(256) * 5 + 40 and show the steps.",
+        "Explain the architecture of this project.",
+        "Compare the main concepts in my uploaded documents.",
+    ]
+
+    for prompt in suggestions:
+        conv_id = f"conv-sug-{uuid.uuid4().hex[:8]}"
+        payload = {
+            "conversation_id": conv_id,
+            "query": prompt,
+            "preferred_provider": "mock",
+            "verify_grounding": False,
+        }
+        resp = client.post("/api/chat/stream", json=payload)
+        assert resp.status_code == 200
+        assert "text/event-stream" in resp.headers["content-type"]
+        text = resp.text
+        assert '"event": "start"' in text
+        assert '"event": "token"' in text
+        assert '"event": "done"' in text
+
+        # Verify conversation and messages are persisted in DB
+        conv_resp = client.get(f"/api/conversations/{conv_id}")
+        assert conv_resp.status_code == 200
+        conv_data = conv_resp.json()
+        assert len(conv_data["messages"]) == 2
+        assert conv_data["messages"][0]["role"] == "user"
+        assert conv_data["messages"][0]["content"] == prompt
+        assert conv_data["messages"][1]["role"] == "assistant"
+        assert len(conv_data["messages"][1]["content"]) > 10

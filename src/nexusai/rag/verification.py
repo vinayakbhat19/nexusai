@@ -17,12 +17,15 @@ STOPWORDS: Set[str] = {
     "is",
     "in",
     "it",
+    "its",
     "of",
     "and",
     "or",
     "to",
     "this",
     "that",
+    "these",
+    "those",
     "for",
     "with",
     "as",
@@ -41,6 +44,69 @@ STOPWORDS: Set[str] = {
     "do",
     "does",
     "did",
+    "can",
+    "could",
+    "shall",
+    "should",
+    "will",
+    "would",
+    "may",
+    "might",
+    "must",
+    "about",
+    "all",
+    "any",
+    "both",
+    "but",
+    "each",
+    "few",
+    "more",
+    "most",
+    "other",
+    "some",
+    "such",
+    "than",
+    "too",
+    "what",
+    "when",
+    "where",
+    "which",
+    "who",
+    "why",
+    "how",
+    "also",
+    "like",
+    "into",
+    "between",
+    "used",
+    "using",
+    "allows",
+    "allow",
+    "helps",
+    "well",
+    "their",
+    "there",
+    "here",
+    "while",
+    "during",
+    "just",
+    "only",
+    "often",
+    "even",
+    "through",
+    "within",
+    "without",
+    "along",
+    "across",
+    "source",
+    "page",
+    "according",
+    "context",
+    "based",
+    "provided",
+    "documents",
+    "document",
+    "available",
 }
 
 
@@ -81,7 +147,7 @@ class EvidenceVerifier:
             elif isinstance(item, str):
                 context_texts.append(item)
 
-        corpus_text = " ".join(context_texts)
+        corpus_text = re.sub(r"\s+", " ", " ".join(context_texts))
         corpus_tokens = _extract_content_tokens(corpus_text)
 
         if not corpus_tokens:
@@ -93,8 +159,8 @@ class EvidenceVerifier:
                 unsupported_claims=[answer.strip()],
             )
 
-        # Break answer into sentence claims
-        raw_sentences = re.split(r"(?<=[.!?])\s+", answer.strip())
+        # Break answer into sentence claims and bullet items
+        raw_sentences = re.split(r"(?<=[.!?])\s+|\n+", answer.strip())
         claims = [s.strip() for s in raw_sentences if len(s.strip()) > 5]
 
         if not claims:

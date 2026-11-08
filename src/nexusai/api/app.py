@@ -1,29 +1,41 @@
-"""FastAPI backend application for NexusAI."""
+"""FastAPI backend application for NexusAI unified ChatGPT-style platform."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
-import shutil
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from nexusai import __version__
 from nexusai.agents.workflow import AgentWorkflow
+from nexusai.auth.dependencies import get_current_admin, get_current_user, get_optional_user
+from nexusai.auth.security import create_access_token, decode_access_token, verify_password
+from nexusai.cache.response_cache import get_cache
+from nexusai.chat.service import UnifiedChatService
+from nexusai.code import CodeAnalyzer, CodeParser, CodePatcher, RepositoryIndexer
 from nexusai.config import get_settings
+from nexusai.db.repository import get_repository
+from nexusai.embeddings.providers import get_embedding_provider
 from nexusai.evaluation.metrics import EvaluationRunner
 from nexusai.ingestion.pipeline import IngestionPipeline
+from nexusai.models.providers import ModelGateway
 from nexusai.models.router import ModelRouter
 from nexusai.rag.pipeline import RAGPipeline
 from nexusai.retrieval.hybrid_search import HybridRetriever
 from nexusai.retrieval.vector_store import QdrantVectorStore
 from nexusai.schemas import (
     AgentResponse,
+    ChatMessage,
+    MessageRole,
     ModelProvider,
     RAGResponse,
     RoutingDecision,
@@ -39,7 +51,11 @@ from nexusai.tools.registry import ToolRegistry
 logger = logging.getLogger(__name__)
 
 
-# Request Models
+# -----------------------------------------------------------------------------
+# Request & Response Models
+# -----------------------------------------------------------------------------
+
+
 class QueryRequest(BaseModel):
     query: str = Field(description="The user's natural language question")
     top_k: Optional[int] = Field(default=None, ge=1, le=20)
@@ -58,13 +74,137 @@ class ToolExecutionRequest(BaseModel):
     arguments: Dict[str, Any] = Field(default_factory=dict, description="Tool parameter values")
 
 
+class ChatStreamRequest(BaseModel):
+    conversation_id: str = Field(description="Persistent conversation identifier")
+    query: str = Field(description="Natural language user prompt")
+    attachments: Optional[List[Dict[str, Any]]] = Field(default_factory=list, description="Attached documents")
+    preferred_provider: Optional[str] = Field(default=None, description="Optional provider override")
+    verify_grounding: bool = Field(default=True, description="Verify claim groundedness against evidence")
+
+
+class ConversationCreateRequest(BaseModel):
+    title: Optional[str] = Field(default=None, description="Initial conversation title")
+    conversation_id: Optional[str] = Field(default=None, description="Optional preset UUID")
+
+
+class ConversationUpdateRequest(BaseModel):
+    title: str = Field(description="New conversation title")
+
+
+class RegisterRequest(BaseModel):
+    email: str = Field(description="User email address")
+    password: str = Field(description="Plain text password (hashed upon receipt)")
+    name: str = Field(description="User full or display name")
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(description="User email address")
+    password: str = Field(description="Account password")
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(description="Current account password")
+    new_password: str = Field(description="New replacement password")
+
+
+class ProfileUpdateRequest(BaseModel):
+    name: str = Field(description="Updated display name")
+
+
+class AdminLoginRequest(BaseModel):
+    email: str = Field(description="Administrator email address")
+    password: str = Field(description="Administrator password")
+
+
+class BootstrapAdminRequest(BaseModel):
+    email: str = Field(description="Administrator email address")
+    password: str = Field(description="Administrator password")
+    name: Optional[str] = Field(default="Nexus Administrator", description="Administrator name")
+
+
+class UpdateRoleRequest(BaseModel):
+    role: str = Field(description="New user role ('user' or 'admin')")
+
+
+class CreateAPIKeyRequest(BaseModel):
+    name: str = Field(default="Default API Key", description="User-specified key name or label")
+
+
+class OpenAIMessage(BaseModel):
+    role: str
+    content: str
+
+
+class OpenAIChatCompletionRequest(BaseModel):
+    model: Optional[str] = "foxy-3.8b"
+    messages: List[OpenAIMessage]
+    stream: Optional[bool] = False
+    temperature: Optional[float] = 0.7
+    max_tokens: Optional[int] = None
+
+
+class OpenAIEmbeddingRequest(BaseModel):
+    input: Any  # str or List[str]
+    model: Optional[str] = "bge-small-en-v1.5"
+
+
+class CodeIndexRequest(BaseModel):
+    path: str = Field(description="Root path of the repository or workspace to index")
+    name: Optional[str] = Field(default=None, description="Optional workspace name")
+    force_reindex: Optional[bool] = Field(default=False, description="Force reindexing all files")
+
+
+class CodeAnalyzeRequest(BaseModel):
+    code: Optional[str] = Field(default=None, description="Snippet or source code content")
+    task: str = Field(
+        default="explain",
+        description="Analysis task: explain, find_bugs, optimize, generate_tests, refactor, explain_architecture",
+    )
+    filename: Optional[str] = Field(default=None, description="Target file name or path")
+    context: Optional[str] = Field(default=None, description="Surrounding code context")
+    workspace_id: Optional[str] = Field(default=None, description="Workspace ID for repo-level analysis")
+
+
+class CodeReviewRequest(BaseModel):
+    code: str = Field(description="Source code to review")
+    filename: Optional[str] = Field(default=None, description="File name")
+
+
+class CodePatchRequest(BaseModel):
+    target_file: str = Field(description="Path to target file being modified")
+    original_code: str = Field(description="Current file content")
+    instructions: str = Field(description="Instructions or prompt for the modification")
+    workspace_id: Optional[str] = Field(default=None, description="Optional workspace ID")
+
+
+class CodePatchApproveRequest(BaseModel):
+    workspace_root: Optional[str] = Field(default=None, description="Workspace root directory override")
+
+
+# -----------------------------------------------------------------------------
+# Admin Security Dependency
+# -----------------------------------------------------------------------------
+
+
+def verify_admin_key(
+    admin: Dict[str, Any] = Depends(get_current_admin),
+) -> str:
+    """Enforce server-side authorization for administration endpoints via role or key."""
+    return str(admin.get("email") or admin.get("id") or "admin")
+
+
+# -----------------------------------------------------------------------------
+# Application Factory
+# -----------------------------------------------------------------------------
+
+
 def create_app(vector_store: Optional[QdrantVectorStore] = None) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     settings = get_settings()
 
     app = FastAPI(
-        title="NexusAI API",
-        description="Multi-Model RAG, Intelligent Routing, and Tool-Calling Platform API",
+        title="NexusAI Unified Platform API",
+        description="Unified ChatGPT-style AI assistant with modular RAG, multi-model routing, tools, memory, and caching",
         version=__version__,
         docs_url="/docs",
         redoc_url="/redoc",
@@ -79,7 +219,17 @@ def create_app(vector_store: Optional[QdrantVectorStore] = None) -> FastAPI:
         allow_headers=["*"],
     )
 
-    # Shared vector store and retriever instances
+    # Shared singletons & services
+    repo = get_repository()
+    cache = get_cache()
+
+    # Provision administrator if configured in settings/environment
+    if settings.admin_email and settings.admin_password:
+        repo.ensure_admin_user(
+            email=settings.admin_email,
+            password=settings.admin_password,
+            name=settings.admin_name,
+        )
     vector_store = vector_store or QdrantVectorStore()
     retriever = HybridRetriever(vector_store=vector_store)
     rag_pipeline = RAGPipeline(retriever=retriever)
@@ -94,6 +244,17 @@ def create_app(vector_store: Optional[QdrantVectorStore] = None) -> FastAPI:
     router = ModelRouter()
     ingestion = IngestionPipeline()
 
+    unified_chat_service = UnifiedChatService(
+        retriever=retriever,
+        router=router,
+        tool_registry=tool_registry,
+    )
+    code_analyzer = CodeAnalyzer(gateway=ModelGateway())
+
+    # -------------------------------------------------------------------------
+    # Core System Endpoints
+    # -------------------------------------------------------------------------
+
     @app.get("/health", tags=["System"])
     def health_check() -> Dict[str, Any]:
         """Health check reporting vector store index count and runtime configuration."""
@@ -106,6 +267,7 @@ def create_app(vector_store: Optional[QdrantVectorStore] = None) -> FastAPI:
                 "indexed_vectors": vector_store.count(),
             },
             "default_provider": settings.default_provider,
+            "response_cache": cache.get_stats(),
         }
 
     @app.get("/config", tags=["System"])
@@ -113,9 +275,267 @@ def create_app(vector_store: Optional[QdrantVectorStore] = None) -> FastAPI:
         """Retrieve active configuration parameters with credentials masked."""
         return settings.masked_dict()
 
+    # -------------------------------------------------------------------------
+    # Authentication & User Account Management API
+    # -------------------------------------------------------------------------
+
+    @app.post("/api/auth/register", tags=["Auth"])
+    def register_user(req: RegisterRequest) -> Dict[str, Any]:
+        """Register a new user account with secure password hashing."""
+        existing = repo.get_user_by_email(req.email)
+        if existing:
+            raise HTTPException(status_code=400, detail="An account with this email already exists.")
+        # Mandatory: Public registration unconditionally creates role='user' accounts
+        user = repo.create_user(email=req.email, password=req.password, name=req.name, role="user")
+        token = create_access_token(user_id=user["id"], email=user["email"], role=user["role"])
+        return {"token": token, "user": user}
+
+    @app.post("/api/auth/login", tags=["Auth"])
+    def login_user(req: LoginRequest) -> Dict[str, Any]:
+        """Authenticate user and issue signed session JWT token."""
+        user = repo.get_user_by_email(req.email)
+        if not user or not verify_password(req.password, user["hashed_password"]):
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+        token = create_access_token(user_id=user["id"], email=user["email"], role=user["role"])
+        return {
+            "token": token,
+            "user": {
+                "id": user["id"],
+                "email": user["email"],
+                "name": user["name"],
+                "role": user["role"],
+                "created_at": user["created_at"],
+                "updated_at": user["updated_at"],
+            },
+        }
+
+    @app.post("/api/auth/admin/login", tags=["Auth"])
+    def admin_login(req: AdminLoginRequest) -> Dict[str, Any]:
+        """Authenticate administrator account and issue administrative session token."""
+        user = repo.get_user_by_email(req.email)
+        if not user or not verify_password(req.password, user["hashed_password"]):
+            raise HTTPException(status_code=401, detail="Invalid administrator credentials.")
+        if user.get("role") != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied: This account does not have administrator privileges.",
+            )
+        token = create_access_token(user_id=user["id"], email=user["email"], role=user["role"])
+        return {
+            "token": token,
+            "user": {
+                "id": user["id"],
+                "email": user["email"],
+                "name": user["name"],
+                "role": user["role"],
+                "created_at": user["created_at"],
+                "updated_at": user["updated_at"],
+            },
+        }
+
+    @app.post("/api/auth/admin/bootstrap", tags=["Admin"])
+    def bootstrap_admin_endpoint(
+        req: BootstrapAdminRequest,
+        _: Dict[str, Any] = Depends(get_current_admin),
+    ) -> Dict[str, Any]:
+        """Provision or update an administrator account."""
+        admin = repo.ensure_admin_user(
+            email=req.email,
+            password=req.password,
+            name=req.name or "Nexus Administrator",
+        )
+        return {"status": "admin_provisioned", "user": admin}
+
+    @app.post("/api/auth/logout", tags=["Auth"])
+    def logout_user(
+        authorization: Optional[str] = Header(None),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        """Revoke active JWT access token."""
+        if authorization and authorization.startswith("Bearer "):
+            token = authorization[7:].strip()
+            payload = decode_access_token(token)
+            if payload and "jti" in payload:
+                repo.revoke_token(jti=payload["jti"], user_id=user["id"])
+        return {"status": "logged_out"}
+
+    @app.get("/api/auth/me", tags=["Auth"])
+    def get_me(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+        """Retrieve current authenticated user profile."""
+        return user
+
+    @app.patch("/api/auth/profile", tags=["Auth"])
+    def update_profile(
+        req: ProfileUpdateRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        """Update authenticated user profile information."""
+        updated = repo.update_user_profile(user_id=user["id"], name=req.name)
+        if not updated:
+            raise HTTPException(status_code=400, detail="Failed to update profile.")
+        db_user = repo.get_user_by_id(user["id"])
+        if not db_user:
+            raise HTTPException(status_code=404, detail="User not found.")
+        return {
+            "id": db_user["id"],
+            "email": db_user["email"],
+            "name": db_user["name"],
+            "role": db_user["role"],
+            "created_at": db_user["created_at"],
+            "updated_at": db_user["updated_at"],
+        }
+
+    @app.post("/api/auth/change-password", tags=["Auth"])
+    def change_password(
+        req: ChangePasswordRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        """Change authenticated user password."""
+        db_user = repo.get_user_by_id(user["id"], include_password=True)
+        if not db_user or not verify_password(req.current_password, db_user["hashed_password"]):
+            raise HTTPException(status_code=400, detail="Current password is incorrect.")
+        repo.update_user_password(user["id"], req.new_password)
+        return {"status": "password_changed"}
+
+    @app.delete("/api/auth/account", tags=["Auth"])
+    def delete_account(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+        """Delete user account and prune any unreferenced shared documents."""
+        user_docs = repo.get_user_documents(user["id"])
+        for doc in user_docs:
+            doc_id = doc["id"]
+            unlinked = repo.unlink_user_document(user["id"], doc_id)
+            if unlinked.get("remaining_references", 0) == 0:
+                retriever.delete_document(doc_id)
+                repo.delete_document_record(doc_id)
+        repo.delete_user_account(user["id"])
+        cache.invalidate_user(user["id"])
+        return {"status": "account_deleted"}
+
+    # -------------------------------------------------------------------------
+    # Developer API Key Management API
+    # -------------------------------------------------------------------------
+
+    @app.post("/api/auth/api-keys", tags=["Auth"])
+    def create_api_key(
+        req: CreateAPIKeyRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        """Generate a new secure developer API key for authenticated user."""
+        meta, raw_key = repo.create_api_key(user_id=user["id"], name=req.name)
+        return {**meta, "key": raw_key}
+
+    @app.get("/api/auth/api-keys", tags=["Auth"])
+    def list_api_keys(
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> List[Dict[str, Any]]:
+        """List all active and revoked API keys for authenticated user."""
+        return repo.list_api_keys(user["id"])
+
+    @app.delete("/api/auth/api-keys/{key_id}", tags=["Auth"])
+    def revoke_api_key(
+        key_id: str,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        """Revoke an API key immediately."""
+        revoked = repo.revoke_api_key(user["id"], key_id)
+        if not revoked:
+            raise HTTPException(status_code=404, detail="API key not found or already revoked.")
+        return {"status": "revoked", "key_id": key_id}
+
+    # -------------------------------------------------------------------------
+    # Unified Conversations API (Persistent History & Multi-User Isolation)
+    # -------------------------------------------------------------------------
+
+    @app.post("/api/conversations", tags=["Conversations"])
+    def create_conversation(
+        req: ConversationCreateRequest,
+        user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+    ) -> Dict[str, Any]:
+        """Create a new persistent conversation thread for authenticated user."""
+        user_id = user["id"] if user else "default_user"
+        return repo.create_conversation(title=req.title, user_id=user_id, conversation_id=req.conversation_id)
+
+    @app.get("/api/conversations", tags=["Conversations"])
+    def list_conversations(
+        user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+    ) -> List[Dict[str, Any]]:
+        """List all persistent conversations owned by authenticated user."""
+        user_id = user["id"] if user else "default_user"
+        return repo.list_conversations(user_id=user_id)
+
+    @app.get("/api/conversations/{conversation_id}", tags=["Conversations"])
+    def get_conversation(
+        conversation_id: str,
+        user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+    ) -> Dict[str, Any]:
+        """Retrieve conversation history enforcing user ownership."""
+        user_id = user["id"] if user else None
+        conv = repo.get_conversation(conversation_id, user_id=user_id)
+        if not conv:
+            raise HTTPException(status_code=404, detail=f"Conversation '{conversation_id}' not found.")
+        return conv
+
+    @app.patch("/api/conversations/{conversation_id}", tags=["Conversations"])
+    def update_conversation(
+        conversation_id: str,
+        req: ConversationUpdateRequest,
+        user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+    ) -> Dict[str, Any]:
+        """Rename an existing conversation thread."""
+        user_id = user["id"] if user else None
+        conv = repo.get_conversation(conversation_id, user_id=user_id)
+        if not conv:
+            raise HTTPException(status_code=404, detail=f"Conversation '{conversation_id}' not found.")
+        repo.update_conversation_title(conversation_id, req.title)
+        return {"status": "updated", "id": conversation_id, "title": req.title}
+
+    @app.delete("/api/conversations/{conversation_id}", tags=["Conversations"])
+    def delete_conversation(
+        conversation_id: str,
+        user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+    ) -> Dict[str, Any]:
+        """Delete a conversation and all its messages."""
+        user_id = user["id"] if user else None
+        conv = repo.get_conversation(conversation_id, user_id=user_id)
+        if not conv:
+            raise HTTPException(status_code=404, detail=f"Conversation '{conversation_id}' not found.")
+        repo.delete_conversation(conversation_id)
+        return {"status": "deleted", "id": conversation_id}
+
+    # -------------------------------------------------------------------------
+    # Unified Chat Stream (ChatGPT-Style SSE Workflow)
+    # -------------------------------------------------------------------------
+
+    @app.post("/api/chat/stream", tags=["Unified Chat"])
+    def stream_unified_chat(
+        req: ChatStreamRequest,
+        user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+    ) -> StreamingResponse:
+        """Stream conversational assistant response token-by-token with user memory, tools, and RAG."""
+        user_id = user["id"] if user else "default_user"
+        return StreamingResponse(
+            unified_chat_service.stream_chat(
+                conversation_id=req.conversation_id,
+                query=req.query,
+                attachments=req.attachments,
+                preferred_provider=req.preferred_provider,
+                verify_grounding=req.verify_grounding,
+                user_id=user_id,
+            ),
+            media_type="text/event-stream",
+        )
+
+    # -------------------------------------------------------------------------
+    # Document Knowledge Base API (Content Deduplication & Ref-Counted Deletion)
+    # -------------------------------------------------------------------------
+
     @app.post("/api/documents/upload", tags=["Documents"])
-    async def upload_document(file: UploadFile = File(...)) -> Dict[str, Any]:
-        """Upload and ingest a document (.pdf, .txt, .md, .docx, .csv) into the vector store."""
+    async def upload_document(
+        file: UploadFile = File(...),
+        user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+    ) -> Dict[str, Any]:
+        """Upload and ingest a document with SHA-256 content deduplication and user association."""
+        user_id = user["id"] if user else "default_user"
         ext = Path(file.filename or "").suffix.lower()
         if ext not in settings.supported_extensions:
             raise HTTPException(
@@ -123,24 +543,85 @@ def create_app(vector_store: Optional[QdrantVectorStore] = None) -> FastAPI:
                 detail=f"Unsupported file format '{ext}'. Allowed: {settings.supported_extensions}",
             )
 
+        content_bytes = await file.read()
+        content_hash = hashlib.sha256(content_bytes).hexdigest()
+        file_size = len(content_bytes)
+
+        # Check content deduplication: if exact content exists and configuration matches, reuse
+        existing = repo.get_document_by_content_hash(content_hash)
+        if (
+            existing
+            and existing["chunk_size"] == settings.chunk_size
+            and existing["chunk_overlap"] == settings.chunk_overlap
+            and existing["embedding_model"] == settings.local_embedding_model
+        ):
+            # Check if user is already associated
+            existing_assoc = repo.get_user_document_association(user_id, existing["id"])
+            if not existing_assoc:
+                repo.associate_user_document(
+                    user_id=user_id,
+                    document_id=existing["id"],
+                    display_filename=file.filename or "uploaded_file",
+                )
+            cache.invalidate_user(user_id)
+            return {
+                "document_id": existing["id"],
+                "filename": file.filename,
+                "deduplicated": True,
+                "file_size_bytes": file_size,
+                "chunks_indexed": existing["total_chunks"],
+                "status": "reused",
+                "message": "Content deduplicated: identical document already processed. Reused existing index and embeddings.",
+            }
+
+        # Otherwise, process file freshly
         uploads_dir = settings.data_dir / "uploads"
         uploads_dir.mkdir(parents=True, exist_ok=True)
-        dest_path = uploads_dir / file.filename
+        safe_filename = f"{uuid.uuid4().hex[:8]}_{file.filename}"
+        dest_path = uploads_dir / safe_filename
 
         try:
             with dest_path.open("wb") as buffer:
-                shutil.copyfileobj(file.file, buffer)
+                buffer.write(content_bytes)
 
             docs, chunks = ingestion.process_file(dest_path)
+            parent_doc_id = docs[0].id if docs else str(uuid.uuid4())
+
             if chunks:
                 retriever.index_chunks(chunks)
 
+            # Record document metadata
+            repo.create_document(
+                document_id=parent_doc_id,
+                content_hash=content_hash,
+                storage_path=str(dest_path),
+                file_size_bytes=file_size,
+                file_extension=ext,
+                total_documents_parsed=len(docs),
+                total_chunks=len(chunks),
+                chunk_size=settings.chunk_size,
+                chunk_overlap=settings.chunk_overlap,
+                embedding_model=settings.local_embedding_model,
+            )
+
+            # Associate document with user
+            repo.associate_user_document(
+                user_id=user_id,
+                document_id=parent_doc_id,
+                display_filename=file.filename or "uploaded_file",
+            )
+
+            cache.invalidate_user(user_id)
+
             return {
+                "document_id": parent_doc_id,
                 "filename": file.filename,
-                "file_size_bytes": dest_path.stat().st_size,
+                "deduplicated": False,
+                "file_size_bytes": file_size,
                 "documents_parsed": len(docs),
                 "chunks_indexed": len(chunks),
                 "status": "indexed",
+                "message": "File parsed, chunked, and embedded into vector store.",
             }
         except Exception as e:
             logger.error(f"Upload ingestion failed: {e}", exc_info=True)
@@ -150,21 +631,41 @@ def create_app(vector_store: Optional[QdrantVectorStore] = None) -> FastAPI:
             )
 
     @app.get("/api/documents", tags=["Documents"])
-    def list_documents() -> Dict[str, Any]:
-        """List summary of indexed document corpus and distinct documents."""
-        docs = vector_store.get_all_documents()
+    def list_documents(user: Optional[Dict[str, Any]] = Depends(get_optional_user)) -> Dict[str, Any]:
+        """List summary of indexed documents authorized for current user."""
+        user_id = user["id"] if user else "default_user"
+        user_docs = repo.get_user_documents(user_id)
         return {
             "total_vectors": vector_store.count(),
             "collection_name": settings.collection_name,
-            "total_documents": len(docs),
-            "documents": docs,
+            "total_documents": len(user_docs),
+            "documents": user_docs,
         }
 
     @app.delete("/api/documents/{document_id}", tags=["Documents"])
-    def delete_document(document_id: str) -> Dict[str, str]:
-        """Delete an indexed document by its document ID from vector and keyword stores."""
-        retriever.delete_document(document_id)
-        return {"status": "deleted", "document_id": document_id}
+    def delete_document(
+        document_id: str,
+        user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+    ) -> Dict[str, Any]:
+        """Unlink document from user. If reference count reaches zero, prune underlying chunks and storage."""
+        user_id = user["id"] if user else "default_user"
+        unlinked = repo.unlink_user_document(user_id, document_id)
+        if not unlinked.get("unlinked"):
+            raise HTTPException(status_code=404, detail="Document not associated with current user.")
+
+        pruned = False
+        if unlinked.get("remaining_references", 0) == 0:
+            retriever.delete_document(document_id)
+            repo.delete_document_record(document_id)
+            pruned = True
+
+        cache.invalidate_user(user_id)
+        return {
+            "status": "deleted",
+            "document_id": document_id,
+            "pruned_underlying": pruned,
+            "remaining_references": unlinked.get("remaining_references", 0),
+        }
 
     @app.get("/api/documents/{document_id}/chunks", tags=["Documents"])
     def get_document_chunks(document_id: str) -> List[Dict[str, Any]]:
@@ -203,18 +704,21 @@ def create_app(vector_store: Optional[QdrantVectorStore] = None) -> FastAPI:
             "results": [r.model_dump() for r in results],
         }
 
+    # -------------------------------------------------------------------------
+    # Backward-Compatible Direct RAG Endpoints
+    # -------------------------------------------------------------------------
+
     @app.post("/api/rag/query", response_model=RAGResponse, tags=["RAG"])
     def query_rag(req: QueryRequest) -> RAGResponse:
         """Run document-grounded RAG query with source citations and evidence verification."""
         try:
-            response = rag_pipeline.run(
+            return rag_pipeline.run(
                 query=req.query,
                 top_k=req.top_k,
                 use_hybrid=req.use_hybrid,
                 verify_evidence=req.verify_evidence,
                 preferred_provider=req.preferred_provider,
             )
-            return response
         except Exception as e:
             logger.error(f"RAG query error: {e}", exc_info=True)
             raise HTTPException(status_code=500, detail=str(e))
@@ -250,6 +754,10 @@ def create_app(vector_store: Optional[QdrantVectorStore] = None) -> FastAPI:
                 yield f"data: {json.dumps({'event': 'error', 'error': str(e)})}\n\n"
 
         return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+    # -------------------------------------------------------------------------
+    # Backward-Compatible Agent & Tools Endpoints
+    # -------------------------------------------------------------------------
 
     @app.post("/api/agent/run", response_model=AgentResponse, tags=["Agent"])
     def run_agent(req: AgentRequest) -> AgentResponse:
@@ -321,12 +829,426 @@ def create_app(vector_store: Optional[QdrantVectorStore] = None) -> FastAPI:
 
         return run_benchmark_suite(str(report_path))
 
-    # Mount static frontend production build if available
+    # -------------------------------------------------------------------------
+    # OpenAI-Compatible Developer API (/v1)
+    # -------------------------------------------------------------------------
+
+    @app.get("/v1/models", tags=["OpenAI Compatible"])
+    def list_openai_models(
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        """List available models in OpenAI-compatible format with Foxy 3.8B as primary alias."""
+        now = int(time.time())
+        return {
+            "object": "list",
+            "data": [
+                {
+                    "id": "foxy-3.8b",
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "nexusai",
+                    "permission": [],
+                    "root": "foxy-3.8b",
+                    "parent": None,
+                },
+                {
+                    "id": "foxy",
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "nexusai",
+                    "permission": [],
+                    "root": "foxy-3.8b",
+                    "parent": None,
+                },
+                {
+                    "id": "nexusai",
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "nexusai",
+                    "permission": [],
+                    "root": "foxy-3.8b",
+                    "parent": None,
+                },
+            ],
+        }
+
+    @app.post("/v1/chat/completions", tags=["OpenAI Compatible"])
+    async def openai_chat_completions(
+        req: OpenAIChatCompletionRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Any:
+        """OpenAI-compatible chat completions endpoint with full SSE streaming and Foxy 3.8B aliasing."""
+        chat_id = f"chatcmpl_{uuid.uuid4().hex[:24]}"
+        created_ts = int(time.time())
+        public_model = "foxy-3.8b"
+
+        # Map OpenAI role strings to domain ChatMessage
+        messages: List[ChatMessage] = []
+        for m in req.messages:
+            role_val = m.role.lower()
+            if role_val == "system":
+                role = MessageRole.SYSTEM
+            elif role_val in ("assistant", "ai"):
+                role = MessageRole.ASSISTANT
+            else:
+                role = MessageRole.USER
+            messages.append(ChatMessage(role=role, content=m.content))
+
+        # 1. Streaming response
+        if req.stream:
+
+            def sse_generator():
+                first = True
+                full_text = ""
+                gateway = ModelGateway()
+                for token in gateway.stream_chat(messages):
+                    full_text += token
+                    if first:
+                        first = False
+                        chunk = {
+                            "id": chat_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": public_model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"role": "assistant", "content": token},
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                    else:
+                        chunk = {
+                            "id": chat_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": public_model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"content": token},
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                    yield f"data: {json.dumps(chunk)}\n\n"
+
+                # Final termination chunk
+                end_chunk = {
+                    "id": chat_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": public_model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+                yield f"data: {json.dumps(end_chunk)}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(sse_generator(), media_type="text/event-stream")
+
+        # 2. Non-streaming response
+        gateway = ModelGateway()
+        response = gateway.chat(messages, temperature=req.temperature)
+
+        return {
+            "id": chat_id,
+            "object": "chat.completion",
+            "created": created_ts,
+            "model": public_model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": response.content,
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": response.usage.get("prompt_tokens", len(req.messages) * 10),
+                "completion_tokens": response.usage.get("completion_tokens", len(response.content.split())),
+                "total_tokens": response.usage.get("prompt_tokens", 0) + response.usage.get("completion_tokens", 0),
+            },
+        }
+
+    @app.post("/v1/embeddings", tags=["OpenAI Compatible"])
+    def openai_embeddings(
+        req: OpenAIEmbeddingRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        """OpenAI-compatible embedding generation using configured local/cloud embedding provider."""
+        inputs = [req.input] if isinstance(req.input, str) else list(req.input)
+        embedder = get_embedding_provider()
+        vectors = embedder.embed_documents(inputs)
+
+        data = []
+        for idx, vec in enumerate(vectors):
+            data.append(
+                {
+                    "object": "embedding",
+                    "index": idx,
+                    "embedding": vec,
+                }
+            )
+
+        return {
+            "object": "list",
+            "data": data,
+            "model": req.model or settings.local_embedding_model,
+            "usage": {
+                "prompt_tokens": sum(len(t.split()) for t in inputs),
+                "total_tokens": sum(len(t.split()) for t in inputs),
+            },
+        }
+
+    # -------------------------------------------------------------------------
+    # Code Intelligence API (Indexing, Analysis, Review, Safe Patching)
+    # -------------------------------------------------------------------------
+
+    @app.post("/api/code/index", tags=["Code Intelligence"])
+    def index_code_repository(
+        req: CodeIndexRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        """Index a code repository or workspace path incrementally."""
+        try:
+            indexer = RepositoryIndexer(
+                root_path=req.path,
+                user_id=user["id"],
+                workspace_name=req.name,
+            )
+            return indexer.index(force_reindex=bool(req.force_reindex))
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except Exception as e:
+            logger.error(f"Code indexing failed: {e}", exc_info=True)
+            raise HTTPException(status_code=500, detail=f"Indexing failed: {str(e)}")
+
+    @app.get("/api/code/index/{workspace_id}", tags=["Code Intelligence"])
+    def get_workspace_index(
+        workspace_id: str,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        """Retrieve workspace indexing status, file count, and symbol summary."""
+        ws = repo.get_workspace(workspace_id, user_id=user["id"])
+        if not ws:
+            raise HTTPException(status_code=404, detail="Workspace not found.")
+        files = repo.list_code_files(workspace_id)
+        symbols = repo.get_workspace_symbols(workspace_id)
+        return {
+            "workspace": ws,
+            "total_files": len(files),
+            "total_symbols": len(symbols),
+            "files": files[:100],
+            "symbols_sample": symbols[:50],
+        }
+
+    @app.post("/api/code/analyze", tags=["Code Intelligence"])
+    def analyze_code(
+        req: CodeAnalyzeRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        """Analyze code snippet or repository architecture (explain, bugs, optimize, tests, refactor)."""
+        try:
+            if req.workspace_id:
+                return code_analyzer.analyze_workspace(
+                    workspace_id=req.workspace_id,
+                    user_id=user["id"],
+                    query=req.code,
+                )
+            if not req.code:
+                raise HTTPException(status_code=400, detail="Code content or workspace_id is required.")
+            return code_analyzer.analyze_snippet(
+                code=req.code,
+                task=req.task,
+                filename=req.filename,
+                context=req.context,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except Exception as e:
+            logger.error(f"Code analysis error: {e}", exc_info=True)
+            raise HTTPException(status_code=500, detail=f"Code analysis failed: {str(e)}")
+
+    @app.post("/api/code/review", tags=["Code Intelligence"])
+    def review_code(
+        req: CodeReviewRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        """Perform automated code review for security vulnerabilities, bugs, and performance."""
+        try:
+            return code_analyzer.review_code(code=req.code, filename=req.filename)
+        except Exception as e:
+            logger.error(f"Code review error: {e}", exc_info=True)
+            raise HTTPException(status_code=500, detail=f"Code review failed: {str(e)}")
+
+    @app.post("/api/code/patch", tags=["Code Intelligence"])
+    def propose_code_patch(
+        req: CodePatchRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        """Generate a proposed unified diff patch based on instructions, awaiting user approval."""
+        try:
+            return code_analyzer.propose_patch(
+                user_id=user["id"],
+                target_file=req.target_file,
+                original_code=req.original_code,
+                instructions=req.instructions,
+                workspace_id=req.workspace_id,
+            )
+        except Exception as e:
+            logger.error(f"Patch proposal error: {e}", exc_info=True)
+            raise HTTPException(status_code=500, detail=f"Patch generation failed: {str(e)}")
+
+    @app.post("/api/code/patch/{patch_id}/approve", tags=["Code Intelligence"])
+    def approve_code_patch(
+        patch_id: str,
+        req: CodePatchApproveRequest = CodePatchApproveRequest(),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        """Explicitly approve and atomically apply a proposed patch to workspace files."""
+        try:
+            return CodePatcher.apply_patch(
+                patch_id=patch_id,
+                user_id=user["id"],
+                workspace_root=req.workspace_root,
+            )
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except Exception as e:
+            logger.error(f"Patch application error: {e}", exc_info=True)
+            raise HTTPException(status_code=500, detail=f"Patch application failed: {str(e)}")
+
+    # -------------------------------------------------------------------------
+    # Access-Controlled Administration Endpoints (Protected by Admin Role or Key)
+    # -------------------------------------------------------------------------
+
+    @app.get("/api/admin/overview", tags=["Admin"])
+    @app.get("/api/admin/system-health", tags=["Admin"])
+    def admin_overview(_: Dict[str, Any] = Depends(get_current_admin)) -> Dict[str, Any]:
+        """System availability, request volume, error rates, and provider status."""
+        telemetry = repo.get_telemetry_summary()
+        return {
+            "system_status": "operational",
+            "version": __version__,
+            "total_requests": telemetry["total_requests"],
+            "cache_hit_rate": telemetry["cache_hit_rate"],
+            "indexed_vectors": vector_store.count(),
+            "default_provider": settings.default_provider,
+            "active_models": {
+                "ollama": settings.default_ollama_model,
+                "gemini": settings.default_gemini_model,
+                "openai": settings.default_openai_model,
+                "openrouter": settings.default_openrouter_model,
+            },
+        }
+
+    @app.get("/api/admin/code-intelligence", tags=["Admin"])
+    def admin_code_intelligence(_: Dict[str, Any] = Depends(get_current_admin)) -> Dict[str, Any]:
+        """Code intelligence metrics: indexed workspaces, files, and symbol statistics."""
+        conn = repo._get_connection()
+        total_workspaces = conn.execute("SELECT COUNT(*) FROM code_workspaces").fetchone()[0]
+        total_files = conn.execute("SELECT COUNT(*) FROM code_files").fetchone()[0]
+        total_patches = conn.execute("SELECT COUNT(*) FROM code_patches").fetchone()[0]
+        applied_patches = conn.execute("SELECT COUNT(*) FROM code_patches WHERE status = 'applied'").fetchone()[0]
+        return {
+            "total_workspaces": total_workspaces,
+            "total_files_indexed": total_files,
+            "total_patches_generated": total_patches,
+            "applied_patches": applied_patches,
+            "patch_application_rate": round(applied_patches / total_patches, 2) if total_patches > 0 else 0.0,
+        }
+
+    @app.get("/api/admin/performance", tags=["Admin"])
+    @app.get("/api/admin/metrics", tags=["Admin"])
+    def admin_performance(_: Dict[str, Any] = Depends(get_current_admin)) -> Dict[str, Any]:
+        """Time to First Token (TTFT), p50/p95 latency, and generation metrics."""
+        return repo.get_telemetry_summary()
+
+    @app.get("/api/admin/caching", tags=["Admin"])
+    @app.get("/api/admin/cache-stats", tags=["Admin"])
+    def admin_caching(_: Dict[str, Any] = Depends(get_current_admin)) -> Dict[str, Any]:
+        """Response cache hit rate, avoided calls, and cost savings."""
+        return cache.get_stats()
+
+    @app.get("/api/admin/evaluation", tags=["Admin"])
+    @app.get("/api/admin/evaluations", tags=["Admin"])
+    def admin_evaluation(_: Dict[str, Any] = Depends(get_current_admin)) -> Dict[str, Any]:
+        """Benchmark results across retrieval, faithfulness, abstention, and routing."""
+        report_path = Path("benchmark_results.json")
+        if report_path.is_file():
+            with report_path.open("r", encoding="utf-8") as f:
+                return json.load(f)
+        from nexusai.evaluation.benchmark_suite import run_benchmark_suite
+
+        return run_benchmark_suite()
+
+    @app.get("/api/admin/logs", tags=["Admin"])
+    def admin_logs(
+        limit: int = Query(default=50, ge=1, le=200),
+        _: Dict[str, Any] = Depends(get_current_admin),
+    ) -> List[Dict[str, Any]]:
+        """Operational telemetry and latency audit logs."""
+        return repo.get_recent_telemetry_logs(limit=limit)
+
+    @app.get("/api/admin/users", tags=["Admin"])
+    def admin_users(
+        limit: int = Query(default=100, ge=1, le=500),
+        _: Dict[str, Any] = Depends(get_current_admin),
+    ) -> List[Dict[str, Any]]:
+        """List registered user accounts with administrative metadata."""
+        return repo.list_users(limit=limit)
+
+    @app.post("/api/admin/users/{user_id}/role", tags=["Admin"])
+    def admin_update_role(
+        user_id: str,
+        req: UpdateRoleRequest,
+        _: Dict[str, Any] = Depends(get_current_admin),
+    ) -> Dict[str, Any]:
+        """Update role for a user account (restricted to administrators)."""
+        success = repo.set_user_role(user_id=user_id, role=req.role)
+        if not success:
+            raise HTTPException(status_code=404, detail="User account not found.")
+        user = repo.get_user_by_id(user_id)
+        return {"status": "role_updated", "user": user}
+
+    # -------------------------------------------------------------------------
+    # Frontend Static Files Mount & SPA Routing
+    # -------------------------------------------------------------------------
     dist_dir = Path(__file__).resolve().parent.parent.parent.parent / "frontend" / "dist"
     if dist_dir.is_dir():
         from fastapi.staticfiles import StaticFiles
 
-        app.mount("/", StaticFiles(directory=str(dist_dir), html=True), name="frontend")
+        assets_dir = dist_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def spa_fallback(full_path: str):
+            target = dist_dir / full_path
+            if target.is_file() and target.name != "index.html":
+                return FileResponse(target)
+            index_file = dist_dir / "index.html"
+            if index_file.is_file():
+                return FileResponse(
+                    index_file,
+                    headers={
+                        "Cache-Control": "no-cache, no-store, must-revalidate, max-age=0",
+                        "Pragma": "no-cache",
+                        "Expires": "0",
+                    },
+                )
+            raise HTTPException(status_code=404, detail="Frontend file not found.")
 
     return app
 

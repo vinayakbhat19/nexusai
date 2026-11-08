@@ -75,3 +75,6 @@ dmypy.json
 data/
 *.log
 
+
+# Node dependencies
+node_modules/

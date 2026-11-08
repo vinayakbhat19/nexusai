@@ -20,7 +20,7 @@ from nexusai.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
 
-SYSTEM_PROMPT_TEMPLATE = """You are NexusAI, an autonomous agent capable of reasoning and using tools.
+SYSTEM_PROMPT_TEMPLATE = """You are Foxy 3.8B, an autonomous agent capable of reasoning and using tools.
 Solve the user's task using the following reasoning format:
 
 Thought: reason about what to do next

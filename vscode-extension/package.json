@@ -1,0 +1,113 @@
+{
+  "name": "nexusai-foxy",
+  "displayName": "NexusAI — Foxy",
+  "description": "Unified AI Developer Assistant and Code Intelligence Platform powered by Foxy 3.8B",
+  "version": "0.1.0",
+  "publisher": "nexusai",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Machine Learning",
+    "Testing"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onView:nexusai.foxyChatView",
+    "onCommand:nexusai.openChat",
+    "onCommand:nexusai.explainCode",
+    "onCommand:nexusai.analyzeFile",
+    "onCommand:nexusai.analyzeWorkspace",
+    "onCommand:nexusai.findBugs",
+    "onCommand:nexusai.generateTests",
+    "onCommand:nexusai.explainArchitecture"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "nexusai-sidebar",
+          "title": "NexusAI Foxy",
+          "icon": "$(hubot)"
+        }
+      ]
+    },
+    "views": {
+      "nexusai-sidebar": [
+        {
+          "type": "webview",
+          "id": "nexusai.foxyChatView",
+          "name": "Foxy 3.8B Chat"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "nexusai.openChat",
+        "title": "NexusAI: Open Foxy Chat",
+        "category": "NexusAI"
+      },
+      {
+        "command": "nexusai.explainCode",
+        "title": "NexusAI: Explain Selected Code",
+        "category": "NexusAI"
+      },
+      {
+        "command": "nexusai.analyzeFile",
+        "title": "NexusAI: Analyze Current File",
+        "category": "NexusAI"
+      },
+      {
+        "command": "nexusai.analyzeWorkspace",
+        "title": "NexusAI: Analyze Workspace",
+        "category": "NexusAI"
+      },
+      {
+        "command": "nexusai.findBugs",
+        "title": "NexusAI: Find Bugs",
+        "category": "NexusAI"
+      },
+      {
+        "command": "nexusai.generateTests",
+        "title": "NexusAI: Generate Tests",
+        "category": "NexusAI"
+      },
+      {
+        "command": "nexusai.explainArchitecture",
+        "title": "NexusAI: Explain Project Architecture",
+        "category": "NexusAI"
+      }
+    ],
+    "configuration": {
+      "title": "NexusAI",
+      "properties": {
+        "nexusai.serverUrl": {
+          "type": "string",
+          "default": "http://localhost:8000",
+          "description": "FastAPI backend URL for NexusAI server"
+        },
+        "nexusai.apiKey": {
+          "type": "string",
+          "default": "",
+          "description": "NexusAI developer API key (nx_live_...)"
+        },
+        "nexusai.model": {
+          "type": "string",
+          "default": "foxy-3.8b",
+          "description": "Public model alias"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.3.3"
+  }
+}
+

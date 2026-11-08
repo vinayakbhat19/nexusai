@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from qdrant_client import QdrantClient
-from qdrant_client.models import Distance, FieldCondition, Filter, MatchValue, PointStruct, VectorParams
+from qdrant_client.models import Distance, FieldCondition, Filter, MatchAny, MatchValue, PointStruct, VectorParams
 
 from nexusai.config import get_settings
 from nexusai.embeddings.base import BaseEmbeddings
@@ -129,18 +129,24 @@ class QdrantVectorStore:
         top_k: int = 5,
         min_score: float = 0.0,
         filters: Optional[Dict[str, Any]] = None,
+        allowed_document_ids: Optional[List[str]] = None,
     ) -> List[SearchResult]:
-        """Perform semantic dense search over indexed chunks."""
+        """Perform semantic dense search over indexed chunks with optional multi-user document isolation."""
+        if allowed_document_ids is not None and len(allowed_document_ids) == 0:
+            return []
+
         query_vector = self.embeddings.embed_query(query)
 
         # Build Qdrant metadata filter if specified
-        qdrant_filter = None
+        must_conditions = []
         if filters:
-            must_conditions = []
             for k, v in filters.items():
                 must_conditions.append(FieldCondition(key=f"metadata.{k}", match=MatchValue(value=v)))
-            if must_conditions:
-                qdrant_filter = Filter(must=must_conditions)
+
+        if allowed_document_ids is not None:
+            must_conditions.append(FieldCondition(key="document_id", match=MatchAny(any=allowed_document_ids)))
+
+        qdrant_filter = Filter(must=must_conditions) if must_conditions else None
 
         res = self.client.query_points(
             collection_name=self.collection_name,

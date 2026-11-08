@@ -103,6 +103,7 @@ class ModelProvider(str, Enum):
     OLLAMA = "ollama"
     GEMINI = "gemini"
     OPENAI = "openai"
+    OPENROUTER = "openrouter"
     MOCK = "mock"
 
 

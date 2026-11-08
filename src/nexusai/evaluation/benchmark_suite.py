@@ -321,7 +321,7 @@ class ComprehensiveBenchmark:
 
         # Model Gateway & Router (deterministic mock for repeatable local benchmarks)
         self.gateway = ModelGateway(default_provider=ModelProvider.MOCK)
-        self.router = ModelRouter()
+        self.router = ModelRouter(default_provider=ModelProvider.MOCK)
         self.pipeline = RAGPipeline(
             retriever=self.retriever,
             gateway=self.gateway,

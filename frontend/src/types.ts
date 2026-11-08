@@ -134,11 +134,26 @@ export interface RetrievalExplorationResponse {
   results: SearchResult[];
 }
 
+export interface ConversationItem {
+  id: string;
+  user_id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  message_count?: number;
+  messages?: ChatMessageItem[];
+}
+
 export interface ChatMessageItem {
   id: string;
+  conversation_id?: string;
   role: "user" | "assistant" | "system";
   content: string;
-  timestamp: string;
+  timestamp?: string;
+  created_at?: string;
+  attachments?: Array<{ filename: string; file_size_bytes?: number; file_extension?: string }>;
+  citations?: Citation[];
+  metadata?: Record<string, any>;
   responseMeta?: {
     latency_ms?: number;
     provider?: string;
@@ -146,7 +161,46 @@ export interface ChatMessageItem {
     abstained?: boolean;
     citations?: Citation[];
     verification?: VerificationResult | null;
+    cache_hit?: boolean;
+    ttft_ms?: number;
   };
+}
+
+export interface AdminOverview {
+  system_status: string;
+  version: string;
+  total_requests: number;
+  cache_hit_rate: number;
+  indexed_vectors: number;
+  default_provider: string;
+  active_models: Record<string, string>;
+}
+
+export interface AdminPerformance {
+  total_requests: number;
+  cache_hits: number;
+  cache_misses: number;
+  cache_hit_rate: number;
+  avg_model_ttft_ms: number;
+  ttft_p50_ms: number;
+  ttft_p95_ms: number;
+  avg_latency_ms: number;
+  p50_latency_ms: number;
+  p95_latency_ms: number;
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+}
+
+export interface AdminCaching {
+  enabled: boolean;
+  cache_entries: number;
+  hits: number;
+  misses: number;
+  total_lookups: number;
+  hit_rate: number;
+  invalidations: number;
+  estimated_calls_avoided: number;
+  estimated_savings_usd: number;
 }
 
 export interface ComprehensiveBenchmarkReport {
@@ -265,6 +319,61 @@ export interface ComprehensiveBenchmarkReport {
     ruff_lint_status: string;
     static_analysis_pass: boolean;
   };
+}
+
+export interface UserAccount {
+  id: string;
+  email: string;
+  name: string;
+  role: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AuthResponse {
+  token: string;
+  user: UserAccount;
+}
+
+export type SpatialWorkspaceId =
+  | "chat"
+  | "code"
+  | "knowledge"
+  | "developer"
+  | "admin";
+
+export interface CodeSymbolItem {
+  name: string;
+  kind: string;
+  line_number: number;
+}
+
+export interface CodeAnalysisResult {
+  action: string;
+  file_path: string;
+  analysis: string;
+  language?: string;
+  symbols_referenced?: string[];
+}
+
+export interface CodeReviewResult {
+  filename?: string;
+  summary: string;
+  issues: Array<{
+    severity: string;
+    description: string;
+    line?: number;
+    suggestion?: string;
+  }>;
+  overall_score?: number;
+}
+
+export interface CodePatchResult {
+  patch_id: string;
+  file_path: string;
+  diff: string;
+  status: string;
+  applied_at?: string;
 }
 
 

@@ -63,8 +63,15 @@ class BM25Index:
         tokenized_corpus = [_tokenize(c.content) for c in self._ordered_chunks]
         self._bm25 = BM25Okapi(tokenized_corpus)
 
-    def search(self, query: str, top_k: int = 5) -> List[SearchResult]:
-        """Perform sparse keyword retrieval."""
+    def search(
+        self,
+        query: str,
+        top_k: int = 5,
+        allowed_document_ids: Optional[List[str]] = None,
+    ) -> List[SearchResult]:
+        """Perform sparse keyword retrieval with optional document isolation."""
+        if allowed_document_ids is not None and len(allowed_document_ids) == 0:
+            return []
         if not self._bm25 or not self._ordered_chunks:
             return []
 
@@ -77,6 +84,10 @@ class BM25Index:
         # Pair chunks with scores
         scored: List[SearchResult] = []
         for chunk, score in zip(self._ordered_chunks, scores):
+            if allowed_document_ids is not None:
+                doc_id = chunk.document_id or chunk.metadata.get("parent_doc_id")
+                if doc_id not in allowed_document_ids:
+                    continue
             if score > 0.0:
                 scored.append(SearchResult(chunk=chunk, score=float(score), retrieval_type="bm25"))
 
@@ -143,18 +154,27 @@ class HybridRetriever:
         min_score: float,
         use_hybrid: bool,
         filters: Optional[Dict[str, Any]],
+        allowed_document_ids: Optional[List[str]] = None,
     ) -> List[SearchResult]:
+        if allowed_document_ids is not None and len(allowed_document_ids) == 0:
+            return []
+
         dense_results = self.vector_store.search(
             query=query,
             top_k=top_k * 2,
             min_score=min_score,
             filters=filters,
+            allowed_document_ids=allowed_document_ids,
         )
 
         if not use_hybrid or self.bm25_index.count() == 0:
             return dense_results[:top_k]
 
-        sparse_results = self.bm25_index.search(query=query, top_k=top_k * 2)
+        sparse_results = self.bm25_index.search(
+            query=query,
+            top_k=top_k * 2,
+            allowed_document_ids=allowed_document_ids,
+        )
 
         rrf_scores: Dict[str, float] = {}
         chunk_map: Dict[str, Chunk] = {}
@@ -193,9 +213,12 @@ class HybridRetriever:
         use_hybrid: bool = True,
         rewrite_query: bool = True,
         filters: Optional[Dict[str, Any]] = None,
+        allowed_document_ids: Optional[List[str]] = None,
     ) -> List[SearchResult]:
         """Perform hybrid or pure vector search with optional multi-query expansion and RRF."""
         if not query.strip():
+            return []
+        if allowed_document_ids is not None and len(allowed_document_ids) == 0:
             return []
 
         queries = QueryRewriter.rewrite(query) if rewrite_query else [query]
@@ -207,6 +230,7 @@ class HybridRetriever:
                 min_score=min_score,
                 use_hybrid=use_hybrid,
                 filters=filters,
+                allowed_document_ids=allowed_document_ids,
             )
 
         # Multi-query fusion across query variants
@@ -220,6 +244,7 @@ class HybridRetriever:
                 min_score=min_score,
                 use_hybrid=use_hybrid,
                 filters=filters,
+                allowed_document_ids=allowed_document_ids,
             )
             for rank, sr in enumerate(sub_results, start=1):
                 cid = sr.chunk.id

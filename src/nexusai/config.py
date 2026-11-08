@@ -25,6 +25,24 @@ class Settings(BaseSettings):
     debug: bool = Field(default=False, description="Enable debug logging and diagnostics")
     log_level: str = Field(default="INFO", description="Logging level")
     data_dir: Path = Field(default=Path("./data"), description="Base directory for data storage")
+    db_path: Path = Field(
+        default=Path("./data/nexusai.db"), description="SQLite database path for conversations & cache"
+    )
+    admin_api_key: str = Field(default="nexus-admin-secret-2026", description="Access-controlled admin API key")
+    admin_email: Optional[str] = Field(default=None, description="Optional bootstrap administrator email")
+    admin_password: Optional[str] = Field(default=None, description="Optional bootstrap administrator password")
+    admin_name: str = Field(default="System Administrator", description="Bootstrap administrator display name")
+    jwt_secret: str = Field(
+        default="nexus-jwt-secret-key-super-secure-production-2026",
+        description="Secret key for signing authentication JWT tokens",
+    )
+    jwt_algorithm: str = Field(default="HS256", description="JWT signing algorithm")
+    jwt_expiration_minutes: int = Field(default=60 * 24 * 7, description="JWT token validity in minutes (7 days)")
+    enable_response_cache: bool = Field(default=True, description="Enable intelligent response caching")
+    cache_ttl_seconds: int = Field(default=3600, description="Cache entry TTL in seconds")
+    context_window_messages: int = Field(
+        default=10, description="Number of recent messages included in conversational memory"
+    )
 
     # Vector Storage & Search
     vector_store_backend: str = Field(default="qdrant", description="Vector store backend ('qdrant' or 'in_memory')")
@@ -53,11 +71,16 @@ class Settings(BaseSettings):
 
     # LLM Providers & Keys
     ollama_base_url: str = Field(default="http://localhost:11434", description="Ollama API base URL")
-    default_ollama_model: str = Field(default="llama3.2:latest", description="Default local Ollama model")
+    default_ollama_model: str = Field(default="llama3.1:8b", description="Default local Ollama model")
     gemini_api_key: Optional[str] = Field(default=None, description="Google Gemini API key")
     default_gemini_model: str = Field(default="gemini-1.5-flash", description="Default Gemini model")
     openai_api_key: Optional[str] = Field(default=None, description="OpenAI API key")
     default_openai_model: str = Field(default="gpt-4o-mini", description="Default OpenAI model")
+    openrouter_api_key: Optional[str] = Field(default=None, description="OpenRouter API key")
+    openrouter_base_url: str = Field(default="https://openrouter.ai/api/v1", description="OpenRouter API base URL")
+    default_openrouter_model: str = Field(
+        default="meta-llama/llama-3.1-8b-instruct:free", description="Default OpenRouter model"
+    )
 
     # Routing Defaults
     default_provider: str = Field(default="ollama", description="Default LLM provider")
@@ -80,7 +103,7 @@ class Settings(BaseSettings):
     def masked_dict(self) -> Dict[str, Any]:
         """Return configuration dictionary with sensitive API keys safely masked."""
         data = self.model_dump()
-        for key in ["gemini_api_key", "openai_api_key"]:
+        for key in ["gemini_api_key", "openai_api_key", "openrouter_api_key", "jwt_secret", "admin_api_key", "admin_password"]:
             val = data.get(key)
             if val:
                 data[key] = f"{val[:3]}...{val[-3:]}" if len(val) > 6 else "***"

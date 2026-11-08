@@ -1,8 +1,8 @@
 {
   "meta": {
     "version": "0.1.0",
-    "timestamp": "2026-10-31T04:13:30Z",
-    "duration_seconds": 13.63,
+    "timestamp": "2026-11-02T06:47:38Z",
+    "duration_seconds": 0.63,
     "machine": {
       "system": "Darwin",
       "release": "27.0.0",
@@ -27,25 +27,25 @@
       "recall_at_3": 0.95,
       "precision_at_3": 0.3333,
       "mrr": 0.8333,
-      "avg_latency_ms": 3.97
+      "avg_latency_ms": 2.8
     },
     "sparse_bm25_retrieval": {
       "recall_at_1": 0.95,
       "recall_at_3": 0.95,
       "precision_at_3": 0.3333,
       "mrr": 1.0,
-      "avg_latency_ms": 0.09
+      "avg_latency_ms": 0.05
     },
     "hybrid_rrf_retrieval": {
       "recall_at_1": 0.65,
       "recall_at_3": 0.95,
       "precision_at_3": 0.3333,
       "mrr": 0.8333,
-      "avg_latency_ms": 8.08
+      "avg_latency_ms": 5.59
     }
   },
   "2_answer_quality": {
-    "mean_faithfulness": 0.9341,
+    "mean_faithfulness": 0.8719,
     "mean_citation_precision": 1.0,
     "evaluated_answers": 10
   },
@@ -64,26 +64,26 @@
     "total_prompts": 9,
     "correct_classifications": 8,
     "classification_accuracy": 0.8889,
-    "avg_routing_latency_ms": 0.009,
+    "avg_routing_latency_ms": 0.003,
     "user_preference_override_respected": true
   },
   "5_tool_calling": {
     "total_tool_tests": 7,
     "successful_tests": 7,
     "success_rate": 1.0,
-    "avg_execution_latency_ms": 0.09,
+    "avg_execution_latency_ms": 0.03,
     "test_breakdown": {
       "calc_simple": {
         "passed": true,
-        "latency_ms": 0.07
+        "latency_ms": 0.03
       },
       "calc_sqrt": {
         "passed": true,
-        "latency_ms": 0.04
+        "latency_ms": 0.01
       },
       "calc_trig": {
         "passed": true,
-        "latency_ms": 0.03
+        "latency_ms": 0.01
       },
       "calc_log": {
         "passed": true,
@@ -91,45 +91,45 @@
       },
       "calc_div_zero": {
         "passed": true,
-        "latency_ms": 0.08
+        "latency_ms": 0.05
       },
       "csv_summary": {
         "passed": true,
-        "latency_ms": 0.27
+        "latency_ms": 0.08
       },
       "csv_stats": {
         "passed": true,
-        "latency_ms": 0.13
+        "latency_ms": 0.05
       }
     }
   },
   "6_performance_latency": {
     "sample_count": 10,
-    "p50_latency_ms": 481.58,
-    "p90_latency_ms": 603.18,
-    "p95_latency_ms": 603.18,
-    "mean_latency_ms": 483.88,
-    "min_latency_ms": 387.45,
-    "max_latency_ms": 603.18,
-    "avg_retrieval_latency_ms": 16.71,
-    "throughput_qps": 2.07
+    "p50_latency_ms": 6.07,
+    "p90_latency_ms": 7.83,
+    "p95_latency_ms": 7.83,
+    "mean_latency_ms": 6.2,
+    "min_latency_ms": 5.23,
+    "max_latency_ms": 7.83,
+    "avg_retrieval_latency_ms": 5.89,
+    "throughput_qps": 161.29
   },
   "7_model_performance": {
     "avg_prompt_tokens": 94.8,
-    "avg_completion_tokens": 91.2,
-    "avg_total_tokens": 186.0
+    "avg_completion_tokens": 85.5,
+    "avg_total_tokens": 180.3
   },
   "8_cost_economics": {
     "token_basis": {
       "prompt_tokens_per_query": 94.8,
-      "completion_tokens_per_query": 91.2
+      "completion_tokens_per_query": 85.5
     },
     "cost_per_1000_queries_usd": {
       "local_ollama": 0.0,
-      "google_gemini_1_5_flash": 0.03447,
-      "openai_gpt_4o_mini": 0.06894
+      "google_gemini_1_5_flash": 0.03276,
+      "openai_gpt_4o_mini": 0.06552
     },
-    "savings_vs_cloud_per_million_queries_usd": 34.47
+    "savings_vs_cloud_per_million_queries_usd": 32.76
   },
   "9_reliability_resilience": {
     "simulated_failure_test": "HTTP Provider Failure / Network Disconnect",
@@ -164,7 +164,7 @@
   "11_code_quality": {
     "pytest_status": "passed",
     "pytest_output": "...                                                                      [100%]",
-    "ruff_lint_status": "clean",
-    "static_analysis_pass": true
+    "ruff_lint_status": "warnings_or_errors",
+    "static_analysis_pass": false
   }
 }

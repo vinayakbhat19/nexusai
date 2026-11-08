@@ -71,7 +71,7 @@ class ModelRouter:
                 f"{self.settings.ollama_base_url.rstrip('/')}/api/tags",
                 headers={"User-Agent": "NexusAI-HealthCheck"},
             )
-            with urllib.request.urlopen(req, timeout=0.2) as resp:
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
                 alive = resp.status == 200
         except Exception:
             alive = False
@@ -87,6 +87,8 @@ class ModelRouter:
             return bool(self.settings.gemini_api_key)
         elif provider == ModelProvider.OPENAI:
             return bool(self.settings.openai_api_key)
+        elif provider == ModelProvider.OPENROUTER:
+            return bool(self.settings.openrouter_api_key)
         elif provider == ModelProvider.OLLAMA:
             return self._is_ollama_alive()
         return False
@@ -174,9 +176,17 @@ class ModelRouter:
 
     def _model_for(self, provider: ModelProvider) -> str:
         if provider == ModelProvider.OLLAMA:
-            return self.settings.default_ollama_model
+            from nexusai.models.providers import OllamaProvider
+
+            try:
+                op = OllamaProvider()
+                return op.default_model
+            except Exception:
+                return self.settings.default_ollama_model
         elif provider == ModelProvider.GEMINI:
             return self.settings.default_gemini_model
         elif provider == ModelProvider.OPENAI:
             return self.settings.default_openai_model
+        elif provider == ModelProvider.OPENROUTER:
+            return self.settings.default_openrouter_model
         return "mock-model-v1"

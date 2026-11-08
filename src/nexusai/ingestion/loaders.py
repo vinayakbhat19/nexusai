@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import List, Optional
@@ -89,11 +90,15 @@ class PDFLoader(BaseLoader):
             total_pages = len(reader.pages)
 
             for page_idx, page in enumerate(reader.pages, start=1):
-                page_text = page.extract_text() or ""
-                if page_text.strip():
+                raw_text = page.extract_text() or ""
+                # Normalize PDF text layout so split words/newlines form natural sentences
+                cleaned = re.sub(r"[ \t\r\f\v]+", " ", raw_text)
+                cleaned = re.sub(r"(?<!\n)\n(?!\n)", " ", cleaned)
+                page_text = re.sub(r"\n\s*\n+", "\n\n", cleaned).strip()
+                if page_text:
                     documents.append(
                         Document(
-                            content=page_text.strip(),
+                            content=page_text,
                             metadata={
                                 "source": str(self.file_path.resolve()),
                                 "filename": self.file_path.name,

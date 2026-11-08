@@ -17,6 +17,7 @@ services:
       - OLLAMA_BASE_URL=http://host.docker.internal:11434
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
       - DEFAULT_PROVIDER=${DEFAULT_PROVIDER:-ollama}
       - FALLBACK_PROVIDER=mock
     volumes:

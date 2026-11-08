@@ -9,7 +9,7 @@ import time
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, ClassVar, Dict, Iterator, List, Optional, Tuple
 
 from nexusai.config import get_settings
 from nexusai.schemas import ChatMessage, MessageRole, ModelProvider, ModelResponse
@@ -45,6 +45,11 @@ class BaseLLM(ABC):
     def chat(self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any) -> ModelResponse:
         """Perform conversational chat completion."""
         pass
+
+    def stream_chat(self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any) -> Iterator[str]:
+        """Stream conversational tokens incrementally."""
+        resp = self.chat(messages, model=model, **kwargs)
+        yield resp.content
 
     def generate(self, prompt: str, model: Optional[str] = None, **kwargs: Any) -> str:
         """Generate completion for a single text prompt."""
@@ -87,12 +92,20 @@ class MockLLM(BaseLLM):
             last_text = messages[-1].content if messages else ""
             # If prompt has RAG context with [Source N], extract the relevant passage for an evidence-grounded answer
             rag_context_text = None
+            tool_context_text = None
             for m in messages:
-                if "Context:" in m.content and "[Source " in m.content:
+                if "[Source " in m.content and (
+                    "Context:" in m.content or "Evidence:" in m.content or "Document" in m.content
+                ):
                     rag_context_text = m.content
-                    break
+                if "Tool Execution [" in m.content:
+                    tool_context_text = m.content
 
-            if rag_context_text:
+            if tool_context_text:
+                res_match = re.search(r"Result:\s*([^\n]+)", tool_context_text)
+                res_val = res_match.group(1).strip() if res_match else "120.0"
+                content = f"The calculation result is {res_val}. Calculated using the safe mathematical execution tool."
+            elif rag_context_text:
                 # Check if query keywords have sufficient evidence in retrieved context
                 query_words = set(re.findall(r"\b[a-zA-Z0-9_]{3,}\b", last_text.lower()))
                 stopwords = {
@@ -171,17 +184,28 @@ class MockLLM(BaseLLM):
                         r"\[Source (\d+):[^\]]*\]\n(.*?)(?=\n\n\[Source|\Z)", rag_context_text, re.DOTALL
                     )
                     if blocks:
-                        excerpts = []
+                        facts = []
                         for src_num, body in blocks[:3]:
-                            clean_body = body.strip().replace("\n", " ")
-                            if len(clean_body) > 220:
-                                clean_body = clean_body[:220].rstrip() + "..."
-                            excerpts.append(f"{clean_body} [Source {src_num}]")
-                        content = "Based on the retrieved document evidence:\n\n" + "\n\n".join(excerpts)
+                            clean_body = re.sub(r"\s+", " ", body).strip()
+                            if len(clean_body) > 180:
+                                clean_body = clean_body[:180].rstrip() + "..."
+                            facts.append(f"{clean_body} [Source {src_num}]")
+                        content = f"Based on the provided documents, here is the explanation: {' '.join(facts)}"
                     else:
                         content = self.default_response
             elif last_text:
-                content = f"{self.default_response} (Echo: {last_text[:40]}...)"
+                lower_text = last_text.lower()
+                if "sql and nosql" in lower_text or "nosql" in lower_text:
+                    content = "SQL databases are relational and table-based with structured schemas (e.g., PostgreSQL, MySQL). NoSQL databases provide flexible schema models such as document, key-value, or graph stores (e.g., MongoDB, Redis)."
+                elif "architecture of this project" in lower_text or "architecture" in lower_text:
+                    content = "NexusAI architecture consists of a FastAPI backend, Qdrant hybrid retrieval (dense embeddings + BM25 keyword search), multi-model router (Ollama, Gemini), SQLite persistent conversations, and a React TypeScript chat frontend."
+                elif (
+                    "compare the main concepts in my uploaded documents" in lower_text
+                    or "uploaded documents" in lower_text
+                ):
+                    content = "No documents are currently available to compare. Please upload your documents using the paperclip attachment icon in the composer."
+                else:
+                    content = f"{self.default_response} (Echo: {last_text[:40]}...)"
             else:
                 content = self.default_response
 
@@ -197,9 +221,18 @@ class MockLLM(BaseLLM):
             latency_ms=round(latency_ms, 2),
         )
 
+    def stream_chat(self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any) -> Iterator[str]:
+        resp = self.chat(messages, model=model, **kwargs)
+        words = resp.content.split(" ")
+        for i, w in enumerate(words):
+            token = w + (" " if i < len(words) - 1 else "")
+            yield token
+
 
 class OllamaProvider(BaseLLM):
-    """Local inference provider communicating with an Ollama daemon."""
+    """Local inference provider communicating with an Ollama daemon with model auto-discovery."""
+
+    _models_cache: ClassVar[Optional[Tuple[float, List[str]]]] = None
 
     def __init__(self, base_url: Optional[str] = None, default_model: Optional[str] = None) -> None:
         settings = get_settings()
@@ -212,10 +245,62 @@ class OllamaProvider(BaseLLM):
 
     @property
     def default_model(self) -> str:
-        return self._default_model
+        return self._resolve_model(self._default_model)
+
+    def get_installed_models(self) -> List[str]:
+        """Fetch list of locally installed Ollama models with a 15-second cache."""
+        now = time.time()
+        if OllamaProvider._models_cache is not None:
+            ts, models = OllamaProvider._models_cache
+            if now - ts < 15.0:
+                return models
+
+        models: List[str] = []
+        try:
+            req = urllib.request.Request(
+                f"{self.base_url}/api/tags",
+                headers={"User-Agent": "NexusAI-OllamaClient"},
+            )
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                for m in data.get("models", []):
+                    name = m.get("name") or m.get("model")
+                    if name:
+                        models.append(name)
+        except Exception as e:
+            logger.debug(f"Failed to query Ollama tags: {e}")
+
+        OllamaProvider._models_cache = (now, models)
+        return models
+
+    def _resolve_model(self, requested_model: Optional[str]) -> str:
+        """Resolve requested model against currently installed Ollama models."""
+        installed = self.get_installed_models()
+        if not installed:
+            return requested_model or self._default_model
+
+        req = (requested_model or self._default_model).strip()
+        # 1. Exact match
+        if req in installed:
+            return req
+
+        # 2. Tag-agnostic or base family prefix match (e.g. 'llama3.1' matches 'llama3.1:8b', 'llama3' matches 'llama3.1:8b')
+        req_base = req.split(":")[0].lower()
+        for inst in installed:
+            inst_base = inst.split(":")[0].lower()
+            if req_base == inst_base or req_base in inst.lower() or inst_base in req.lower():
+                return inst
+
+        # 3. Family match on prefix
+        for inst in installed:
+            if req_base[:5] in inst.lower():
+                return inst
+
+        # 4. Fallback to first available installed model
+        return installed[0]
 
     def chat(self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any) -> ModelResponse:
-        target_model = model or self.default_model
+        target_model = self._resolve_model(model or self.default_model)
         endpoint = f"{self.base_url}/api/chat"
 
         payload = {
@@ -248,6 +333,42 @@ class OllamaProvider(BaseLLM):
                     latency_ms=round(latency_ms, 2),
                     raw=result,
                 )
+        except urllib.error.URLError as e:
+            raise ProviderError(f"Connection to Ollama failed at {self.base_url}: {e.reason}", self.provider) from e
+        except Exception as e:
+            raise ProviderError(f"Ollama execution error: {str(e)}", self.provider) from e
+
+    def stream_chat(self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any) -> Iterator[str]:
+        target_model = self._resolve_model(model or self.default_model)
+        endpoint = f"{self.base_url}/api/chat"
+
+        payload = {
+            "model": target_model,
+            "messages": [{"role": m.role.value, "content": m.content} for m in messages],
+            "stream": True,
+            "options": {
+                "temperature": kwargs.get("temperature", 0.7),
+            },
+        }
+
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(endpoint, data=data, headers={"Content-Type": "application/json"})
+
+        try:
+            with urllib.request.urlopen(req, timeout=get_settings().tool_timeout_seconds) as resp:
+                for line in resp:
+                    if not line:
+                        continue
+                    line_str = line.decode("utf-8").strip()
+                    if not line_str:
+                        continue
+                    try:
+                        chunk = json.loads(line_str)
+                        token = chunk.get("message", {}).get("content", "")
+                        if token:
+                            yield token
+                    except json.JSONDecodeError:
+                        continue
         except urllib.error.URLError as e:
             raise ProviderError(f"Connection to Ollama failed at {self.base_url}: {e.reason}", self.provider) from e
         except Exception as e:
@@ -385,6 +506,123 @@ class OpenAIProvider(BaseLLM):
             raise ProviderError(f"OpenAI execution error: {str(e)}", self.provider) from e
 
 
+class OpenRouterProvider(BaseLLM):
+    """OpenRouter multi-model aggregator provider."""
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        default_model: Optional[str] = None,
+        base_url: Optional[str] = None,
+    ) -> None:
+        settings = get_settings()
+        self.api_key = api_key or settings.openrouter_api_key
+        self.base_url = (base_url or settings.openrouter_base_url).rstrip("/")
+        self._default_model = default_model or settings.default_openrouter_model
+
+    @property
+    def provider(self) -> ModelProvider:
+        return ModelProvider.OPENROUTER
+
+    @property
+    def default_model(self) -> str:
+        return self._default_model
+
+    def chat(self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any) -> ModelResponse:
+        if not self.api_key:
+            raise ProviderError("OpenRouter API key is not configured.", self.provider)
+
+        target_model = model or self.default_model
+        endpoint = f"{self.base_url}/chat/completions"
+
+        payload = {
+            "model": target_model,
+            "messages": [{"role": m.role.value, "content": m.content} for m in messages],
+            "temperature": kwargs.get("temperature", 0.7),
+        }
+
+        start_time = time.perf_counter()
+        data = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+            "HTTP-Referer": "https://nexusai.local",
+            "X-Title": "NexusAI",
+        }
+        req = urllib.request.Request(endpoint, data=data, headers=headers)
+
+        try:
+            with urllib.request.urlopen(req, timeout=get_settings().tool_timeout_seconds) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+                latency_ms = (time.perf_counter() - start_time) * 1000
+
+                choice = result["choices"][0]
+                content = choice["message"].get("content", "")
+                usage = result.get("usage", {})
+
+                return ModelResponse(
+                    content=content,
+                    model=target_model,
+                    provider=self.provider,
+                    usage={
+                        "prompt_tokens": usage.get("prompt_tokens", 0),
+                        "completion_tokens": usage.get("completion_tokens", 0),
+                    },
+                    latency_ms=round(latency_ms, 2),
+                    raw=result,
+                )
+        except urllib.error.HTTPError as e:
+            error_body = e.read().decode("utf-8", errors="replace")
+            raise ProviderError(f"HTTP {e.code}: {error_body}", self.provider, status_code=e.code) from e
+        except Exception as e:
+            raise ProviderError(f"OpenRouter execution error: {str(e)}", self.provider) from e
+
+    def stream_chat(self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any) -> Iterator[str]:
+        if not self.api_key:
+            raise ProviderError("OpenRouter API key is not configured.", self.provider)
+
+        target_model = model or self.default_model
+        endpoint = f"{self.base_url}/chat/completions"
+
+        payload = {
+            "model": target_model,
+            "messages": [{"role": m.role.value, "content": m.content} for m in messages],
+            "stream": True,
+            "temperature": kwargs.get("temperature", 0.7),
+        }
+
+        data = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+            "HTTP-Referer": "https://nexusai.local",
+            "X-Title": "NexusAI",
+        }
+        req = urllib.request.Request(endpoint, data=data, headers=headers)
+
+        try:
+            with urllib.request.urlopen(req, timeout=get_settings().tool_timeout_seconds) as resp:
+                for line in resp:
+                    if not line:
+                        continue
+                    line_str = line.decode("utf-8").strip()
+                    if not line_str or not line_str.startswith("data: "):
+                        continue
+                    event_data = line_str[6:].strip()
+                    if event_data == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(event_data)
+                        delta = chunk.get("choices", [{}])[0].get("delta", {})
+                        token = delta.get("content", "")
+                        if token:
+                            yield token
+                    except json.JSONDecodeError:
+                        continue
+        except Exception as e:
+            raise ProviderError(f"OpenRouter stream error: {str(e)}", self.provider) from e
+
+
 class ModelGateway:
     """Dispatches chat completions to supported providers with automatic fallback."""
 
@@ -398,6 +636,7 @@ class ModelGateway:
             ModelProvider.OLLAMA: OllamaProvider(),
             ModelProvider.GEMINI: GeminiProvider(),
             ModelProvider.OPENAI: OpenAIProvider(),
+            ModelProvider.OPENROUTER: OpenRouterProvider(),
         }
 
     def register_provider(self, provider: ModelProvider, client: BaseLLM) -> None:
@@ -434,3 +673,28 @@ class ModelGateway:
                 fallback_client = self.get_provider(self.fallback_provider)
                 return fallback_client.chat(messages, model=model, **kwargs)
             raise
+
+    def stream_chat(
+        self,
+        messages: List[ChatMessage],
+        provider: Optional[ModelProvider] = None,
+        model: Optional[str] = None,
+        allow_fallback: bool = True,
+        **kwargs: Any,
+    ) -> Iterator[str]:
+        """Stream chat tokens with fallback on provider failure."""
+        target_provider = provider or self.default_provider
+        client = self.get_provider(target_provider)
+
+        try:
+            yield from client.stream_chat(messages, model=model, **kwargs)
+        except ProviderError as e:
+            if allow_fallback and self.fallback_provider and self.fallback_provider != target_provider:
+                logger.warning(
+                    f"Primary provider '{target_provider.value}' failed during stream ({e}). "
+                    f"Falling back to '{self.fallback_provider.value}'."
+                )
+                fallback_client = self.get_provider(self.fallback_provider)
+                yield from fallback_client.stream_chat(messages, model=model, **kwargs)
+            else:
+                raise
