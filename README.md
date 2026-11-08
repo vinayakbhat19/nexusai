@@ -1,315 +1,240 @@
 # NexusAI
-## Unified AI Assistant, Multi-Model RAG, and Intelligent Platform
 
-[![Python Version](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue.svg)](https://www.python.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Tests Status](https://img.shields.io/badge/tests-109%20passing-brightgreen.svg)](#-test-suite)
-[![Code Style: Ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
-[![Architecture: LangGraph](https://img.shields.io/badge/orchestration-LangGraph-orange.svg)](https://github.com/langchain-ai/langgraph)
-[![Vector DB: Qdrant](https://img.shields.io/badge/vector%20db-Qdrant-red.svg)](https://qdrant.tech/)
+**A self-hosted AI assistant with multi-user accounts, document Q&A (hybrid RAG), tool-using agents, and a VS Code extension.**
 
-NexusAI is a unified, ChatGPT-style AI assistant platform featuring **Multi-User Authentication & Data Isolation**, **SHA-256 Document Content Deduplication**, **Reference-Counted Deletion**, **User-Scoped Hybrid RAG**, local **Ollama (`llama3.1:8b`) & Cloud LLM streaming**, **intelligent model routing**, **account-aware response caching**, and an **access-controlled admin monitoring suite** with Time to First Token (TTFT) instrumentation.
+![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
+![FastAPI](https://img.shields.io/badge/backend-FastAPI-009688)
+![React](https://img.shields.io/badge/frontend-React%20%2B%20TypeScript-61DAFB)
+![LangGraph](https://img.shields.io/badge/agents-LangGraph-orange)
+![Qdrant](https://img.shields.io/badge/vector%20DB-Qdrant-red)
+![Tests](https://img.shields.io/badge/tests-109-brightgreen)
+
+NexusAI is a ChatGPT-style assistant you can run on your own machine. It answers from a local LLM through Ollama (`llama3.1:8b` by default) or from cloud models (Gemini, OpenAI), and grounds answers in documents you upload, with citations. Each user has their own account, conversations, documents and cache, and an admin console tracks latency, cache use and system health.
 
 ---
 
-## 🏛️ Architecture & Multi-User Workflow
+## Features
 
-NexusAI provides a single unified assistant. Users create authenticated accounts, manage profile settings, organize conversations in a date-grouped sidebar, upload documents with instant SHA-256 content deduplication, and receive conversational streaming responses backed by Ollama and verified document citations.
+- **Chat with streaming** – token-by-token responses over Server-Sent Events, with a stop button and conversation history grouped by date.
+- **Document Q&A (hybrid RAG)** – upload PDF, DOCX, CSV, Markdown or TXT files. Retrieval combines Qdrant vector search and BM25 keyword search (Reciprocal Rank Fusion), then reranks with a cross-encoder. Answers cite their sources and a groundedness check flags unsupported claims.
+- **Model routing** – a rule-based router picks the model and capabilities for each request (direct answer, RAG or tools) and explains its choice. If a provider fails, it falls back automatically.
+- **Tool-using agents** – LangGraph agents can call a safe calculator (AST-based, no `eval`), CSV analysis, document search and codebase search, with step limits.
+- **Multi-user accounts** – bcrypt password hashing, JWT sessions with logout revocation, and strict per-user isolation of conversations, documents, retrieval results and cache.
+- **Document deduplication** – each upload is fingerprinted with SHA-256. Identical content is indexed once and shared, and files and vectors are removed only when the last user deletes them (reference counting).
+- **Response cache** – cache keys include the user and their document set, and are invalidated when documents change.
+- **Admin console** – separate admin login (admins cannot self-register), with Time-to-First-Token and latency percentiles, cache stats, evaluation results, logs and user management. Admin endpoints return `403` to normal users.
+- **Developer API** – OpenAI-compatible endpoints (`/v1/chat/completions`, `/v1/models`, `/v1/embeddings`) with per-user API keys.
+- **Code intelligence** – Tree-sitter parsing, incremental repo indexing that respects `.gitignore` and masks secrets, code explanation and review, and patch previews that need explicit approval.
+- **VS Code extension** – sidebar chat plus commands to explain code, find bugs, generate tests and explain a workspace's architecture.
+
+---
+
+## Architecture
 
 ```mermaid
 flowchart TD
-    User([User Prompt]) --> AuthCheck{JWT Authentication}
-    AuthCheck --> ContextUser[Resolve Authenticated User ID]
-    ContextUser --> ChatService[Unified Chat Orchestration Service]
-    ChatService --> Memory[(SQLite Persistent User Memory)]
-    ChatService --> Cache{Account-Scoped Cache Lookup}
-    Cache -- Hit (0ms LLM) --> StreamClient([SSE Stream Tokens to Client])
-    Cache -- Miss --> Router[Explainable Model Router]
+    User([User prompt]) --> Auth{JWT auth}
+    Auth --> Chat[Chat service]
+    Chat --> Memory[(SQLite: users, conversations)]
+    Chat --> Cache{User-scoped cache}
+    Cache -- hit --> Stream([SSE stream to client])
+    Cache -- miss --> Router[Model router]
 
-    subgraph "Conditional Capabilities"
-        Router --> NeedTools{Requires Tools?}
-        NeedTools -- Yes --> Tools[Calculator / CSV / Codebase Search]
-        NeedTools -- No --> NeedRAG{Document Grounding?}
-        NeedRAG -- Yes --> UserDocs[Lookup User Authorized Doc IDs]
-        UserDocs --> HybridSearch[Hybrid Qdrant Dense + BM25 Sparse]
-        HybridSearch --> Rerank[Cross-Encoder Reranker]
-        NeedRAG -- No --> PromptGen[Direct Synthesis Prompt]
-    end
+    Router --> Tools[Tools: calculator, CSV, code search]
+    Router --> RAG[Hybrid retrieval: Qdrant + BM25]
+    RAG --> Rerank[Cross-encoder rerank]
+    Router --> Direct[Direct prompt]
 
-    Tools & Rerank & PromptGen --> Gateway[Streaming Multi-Model Gateway]
-    Gateway --> Ollama[Local Ollama: llama3.1:8b]
-    Gateway --> Gemini[Google Gemini Cloud]
-    Gateway --> Mock[Deterministic Mock Engine]
+    Tools & Rerank & Direct --> Gateway[Model gateway]
+    Gateway --> Ollama[Ollama, local]
+    Gateway --> Cloud[Gemini / OpenAI]
+    Gateway --> Mock[Mock fallback]
 
-    Ollama & Gemini & Mock --> SSE[Server-Sent Events: Token-by-Token Stream]
-    SSE --> StreamClient
-    StreamClient --> Telemetry[(Telemetry Logs: User TTFT & Latency)]
-    StreamClient --> CacheStore[(Store in User-Scoped Response Cache)]
+    Ollama & Cloud & Mock --> Stream
+    Stream --> Telemetry[(TTFT and latency telemetry)]
 ```
 
 ---
 
-## 🔐 Multi-User Data Management & Content Deduplication
+## Tech stack
 
-1. **Authentication & Session Security**:
-   - Secure password hashing via `bcrypt` with automatic salt generation.
-   - Cryptographically signed JWT tokens with expiration validation and JTI token revocation table for instant logout.
-   - Endpoints for user registration (`/api/auth/register`), login (`/api/auth/login`), profile updates (`/api/auth/profile`), password change, and complete account deletion (`/api/auth/account`).
-
-2. **SHA-256 Document Deduplication & Reference Counting**:
-   - Every file uploaded computes a SHA-256 content fingerprint.
-   - If the exact document content has already been parsed and embedded under compatible settings (`chunk_size`, `chunk_overlap`, `embedding_model`), NexusAI **reuses the existing indexed embeddings** without redundant extraction or vector computation.
-   - Decoupled `documents` (shared processed vectors and storage) from `user_documents` (ownership associations).
-   - Reference-counted deletion: unlinking a document removes access for that user; underlying Qdrant points and disk files are only pruned when remaining reference count reaches 0.
-
-3. **Strict User Isolation**:
-   - **Conversations**: Conversations and message history are isolated per `user_id`. Users cannot view, modify, or delete other users' conversations.
-   - **Retrieval Isolation**: Dense Qdrant search and sparse BM25 retrieval strictly filter to chunks belonging to `allowed_document_ids` authorized for that specific user.
-   - **Cache Scoping**: Response cache keys incorporate `user_id` and authorized document set fingerprints, preventing cache poisoning across accounts. Invalidating or uploading documents instantly purges that user's cache entries.
+| Layer | Tools |
+| --- | --- |
+| Backend | Python 3.11+, FastAPI, Pydantic, Click CLI, SQLite |
+| AI / RAG | LangGraph, Qdrant, BM25 (`rank-bm25`), FastEmbed (`BAAI/bge-small-en-v1.5`), cross-encoder reranker |
+| Models | Ollama (`llama3.1:8b`), Google Gemini, OpenAI, deterministic mock |
+| Frontend | React, TypeScript, Vite |
+| Code intelligence | Tree-sitter |
+| Auth | bcrypt, PyJWT |
+| DevOps | Docker (multi-stage), Docker Compose, pytest, Ruff |
 
 ---
 
-## 📂 Verified Project Structure
+## Getting started
 
-```
-nexusai/
-├── Dockerfile                  # Multi-stage production container build
-├── docker-compose.yml          # Containerized deployment & volume persistence
-├── pyproject.toml              # Modern dependency configuration and tooling
-├── requirements-dev.txt        # Development dependencies
-├── .env.example                # Environment variable configuration template
-│
-├── src/nexusai/
-│   ├── __init__.py             # Package exports & versioning
-│   ├── config.py               # Validated Pydantic BaseSettings with .env overrides
-│   ├── schemas.py              # Domain data contracts (Document, Chunk, SearchResult, RAGResponse)
-│   ├── cli.py                  # Click CLI (info, config, ingest, query, route, eval, serve)
-│   ├── auth/
-│   │   ├── security.py         # Bcrypt hashing & PyJWT token creation/validation
-│   │   └── dependencies.py     # FastAPI dependencies: get_current_user, get_optional_user, get_current_admin
-│   ├── db/
-│   │   └── repository.py       # Thread-safe SQLite repository (users, user_docs, deduplication, conversations, cache)
-│   ├── cache/
-│   │   └── response_cache.py   # User-scoped cryptographic SHA-256 response cache with corpus fingerprinting
-│   ├── chat/
-│   │   └── service.py          # Unified ChatGPT assistant workflow (routing, memory, retrieval, tools, SSE stream)
-│   ├── ingestion/
-│   │   ├── loaders.py          # PDF (pypdf), DOCX, CSV, Markdown, and TXT loaders
-│   │   └── pipeline.py         # Ingestion orchestration and vector store sync
-│   ├── chunking/
-│   │   └── chunker.py          # Hierarchical boundary chunker preserving metadata & pages
-│   ├── embeddings/
-│   │   ├── base.py             # BaseEmbeddings abstract contract
-│   │   └── providers.py        # Local FastEmbed (BGE-small), OpenAI, & deterministic Mock
-│   ├── retrieval/
-│   │   ├── vector_store.py     # Qdrant client with user-scoped allowed_document_ids filtering
-│   │   ├── hybrid_search.py    # Reciprocal Rank Fusion (RRF) combining dense + BM25 with document isolation
-│   │   ├── query_rewriter.py   # Multi-query expansion & comparative query decomposition
-│   │   └── reranker.py         # Configurable cross-encoder precision reranker
-│   ├── models/
-│   │   ├── providers.py        # Gateway supporting Ollama (llama3.1:8b), Gemini, OpenAI, & Mock
-│   │   └── router.py           # Explainable rule-based routing policy & capability checks
-│   ├── rag/
-│   │   ├── pipeline.py         # Query preparation, context assembly, generation & citations
-│   │   └── verification.py     # Token-level claim groundedness checking and hallucination detection
-│   ├── tools/
-│   │   ├── registry.py         # Tool registry, JSON schema export, and execution limits
-│   │   ├── calculator.py       # Safe AST mathematical expression evaluator (no eval)
-│   │   ├── document_search.py  # Knowledge base search tool
-│   │   ├── csv_analysis.py     # Deterministic CSV summaries, stats, filters & aggregations
-│   │   └── codebase_search.py  # Path-contained code search, grep, and file inspection
-│   ├── code/
-│   │   ├── parser.py           # Multi-language AST and Tree-sitter symbol & dependency extractor
-│   │   ├── indexer.py          # Incremental repository indexing with .gitignore & exclusion filters
-│   │   ├── secret_filter.py    # Pre-indexing token & credential detection and masking
-│   │   ├── analyzer.py         # Selected-code analysis, code review, and repository architecture
-│   │   └── patcher.py          # Safe unified diff generation and explicit approval application
-│   ├── agents/
-│   │   └── workflow.py         # Bounded LangGraph multi-step reasoning workflow
-│   ├── evaluation/
-│   │   ├── metrics.py          # Recall@K, Precision@K, Faithfulness, Abstention, & Benchmark runner
-│   │   └── benchmark_suite.py  # 11-dimension empirical benchmark campaign engine
-│   └── api/
-│       └── app.py              # FastAPI REST backend with OpenAI-compatible API, SSE streaming, auth & code intelligence
-│
-├── vscode-extension/           # Native VS Code Extension (NexusAI — Foxy)
-│   ├── package.json            # Extension manifest, contributes views, commands & configuration
-│   ├── tsconfig.json           # Extension TypeScript compiler configuration
-│   └── src/
-│       ├── extension.ts        # Commands registration (Explain, Bugs, Tests, Architecture)
-│       ├── foxyChatView.ts     # Sidebar WebviewViewProvider for Foxy 3.8B chat
-│       └── apiClient.ts        # Client connecting to FastAPI backend
-│
-├── frontend/                   # React + TypeScript + Vite ChatGPT-Style UI
-│   ├── package.json
-│   ├── vite.config.ts
-│   ├── index.html
-│   └── src/
-│       ├── App.tsx             # ChatGPT-style UI (sidebar, date groups, streaming, API keys, admin console)
-│       ├── api.ts              # Typed API client with Bearer auth injection & SSE parser
-│       ├── types.ts            # Frontend schema contracts
-│       └── index.css           # Custom dark-first maximalist design system & tokens
-│
-└── tests/                      # 109 Automated tests across all milestones
-    ├── conftest.py             # Pytest configuration and isolation fixtures
-    ├── test_developer_api.py   # Developer API keys & OpenAI-compatible /v1 endpoints
-    ├── test_code_intelligence.py # AST/Tree-sitter parsing, incremental indexing & safe patches
-    ├── test_admin_auth.py      # Role-based admin access control & permission escalation tests
-    ├── test_auth_and_multiuser.py # Multi-user auth, isolation, deduplication, and ref-counting
-    ├── test_conversations.py   # Persistent SQLite conversation CRUD & telemetry logging
-    ├── test_cache.py           # User-scoped cryptographic response cache
-    ├── test_config.py          # Settings validation & secret masking tests
-    ├── test_schemas.py         # Pydantic schema validation tests
-    ├── test_cli.py             # Click CLI execution tests
-    ├── test_ingestion.py       # PDF, DOCX, CSV, TXT loaders & size limits
-    ├── test_chunking.py        # Text splitting & page metadata preservation
-    ├── test_retrieval.py       # Qdrant persistent storage, search & idempotency
-    ├── test_router.py          # Model routing classification & policy tests
-    ├── test_rag_pipeline.py    # Citations, groundedness, & abstention tests
-    ├── test_tools.py           # Calculator, CSV, Codebase tools & safety bounds
-    ├── test_agents.py          # LangGraph multi-step loops & step limits
-    ├── test_evaluation.py      # Recall@K, Faithfulness, and 11-dimension benchmark suite
-    └── test_api.py             # FastAPI REST endpoints, SSE streams & document management
-```
+### Prerequisites
 
----
+- Python 3.11 or 3.12
+- Node.js 20+ (for the web UI)
+- [Ollama](https://ollama.com) for local models (optional if you use a cloud key)
 
-## ⚡ Quickstart
-
-### 1. Local Environment Setup
-
-Requires Python 3.11 or 3.12:
+### 1. Clone and install
 
 ```bash
+git clone https://github.com/vinayakbhat19/nexusai.git
 cd nexusai
 
-# Create virtual environment
 python3.11 -m venv .venv
-source .venv/bin/activate
-
-# Install package with all dependencies
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -e ".[all]"
 ```
 
-### 2. Environment Configuration
+### 2. Configure
 
 ```bash
 cp .env.example .env
-# Edit .env with your keys (e.g. GEMINI_API_KEY, OPENAI_API_KEY, OLLAMA_BASE_URL)
 ```
 
-### 3. Run Automated Tests
+Edit `.env` to add any API keys you want to use (`GEMINI_API_KEY`, `OPENAI_API_KEY`). For local models, pull the default model:
 
 ```bash
-pytest tests/ -v
-# Verified result: 70 passed in < 4.0s
+ollama pull llama3.1:8b
 ```
 
-### 4. Start the Application Server
+### 3. Build the web UI
+
+```bash
+cd frontend
+npm install
+npm run build
+cd ..
+```
+
+### 4. Run
 
 ```bash
 nexusai serve --host 0.0.0.0 --port 8000
 ```
-Open **http://localhost:8000** in your browser to interact with the full web interface, or visit **http://localhost:8000/docs** for the OpenAPI documentation.
 
----
+- Web app: http://localhost:8000
+- API docs (Swagger): http://localhost:8000/docs
 
-## 💻 CLI Usage
+To work on the frontend with hot reload instead, keep the server running and start `npm run dev` in `frontend/`. Vite serves on http://localhost:3000 and proxies API calls to port 8000.
 
-NexusAI includes a built-in CLI:
+### 5. Create an admin account (optional)
+
+Admins can't sign up through the web app. Create one from the command line:
 
 ```bash
-# Display system status and configuration
-nexusai info
-nexusai config
-
-# Ingest documents from a file or folder
-nexusai ingest ./data/sample.pdf
-
-# Query document evidence with citations and verification
-nexusai query "What are the security requirements for tools?"
-
-# Evaluate routing decision for a given task
-nexusai route "Compare quarterly financial performance in the CSV"
-
-# Run repeatable benchmark evaluation
-nexusai eval --top-k 3
-
-# Run comprehensive 11-dimension benchmark campaign
-nexusai benchmark --output benchmark_results.json
+python -m nexusai.auth.bootstrap --email admin@example.com --password "<strong-password>" --name "Admin"
 ```
 
----
-
-## 📊 Evaluation & Verification Results
-
-NexusAI includes a comprehensive 11-dimension empirical benchmark engine measuring retrieval, quality, routing, security, latency, and cost economics:
-
-| Metric Dimension | Target | Measured Result | Evaluation Condition |
-| :--- | :--- | :--- | :--- |
-| **Hybrid Retrieval Recall@3** | &gt; 80.0% | **95.0%** | Dense + BM25Okapi Reciprocal Rank Fusion |
-| **Sparse BM25 MRR** | &gt; 0.700 | **1.000** | Ground-truth technical corpus |
-| **Factual Faithfulness** | &gt; 85.0% | **93.4%** | Token groundedness of claims in context |
-| **Citation Precision** | 100.0% | **100.0%** | Citations pointing to retrieved passages |
-| **Abstention Accuracy** | &gt; 90.0% | **100.0%** | Out-of-domain rejection without hallucination |
-| **Model Router Accuracy** | &gt; 80.0% | **88.9%** | Task classification across 5 categories |
-| **Tool Execution Success** | 100.0% | **100.0%** | AST Calculator & CSV statistical tools |
-| **Security Containment** | 100.0% | **100.0%** | Path traversal & code injection exploits blocked |
-| **Fallback Resilience** | 100.0% | **100.0%** | Automatic fallback recovery on provider timeout |
-| **Median Pipeline Latency (p50)** | &lt; 800ms | **481ms** | In-memory / persistent embedded inference |
-| **Local Inference API Cost** | $0.00 | **$0.00** | Ollama local hardware execution |
-
-To execute the full campaign:
-```bash
-nexusai benchmark --output benchmark_results.json
-```
+Then sign in at http://localhost:8000/admin/login.
 
 ---
 
-## 🐳 Docker Deployment
+## Run with Docker
 
-Deploy with Docker Compose:
+The Docker image builds the frontend and the backend in one go:
 
 ```bash
-# Build and run containerized platform
 docker compose up --build -d
-
-# Check service health
-docker compose ps
 curl http://localhost:8000/health
 ```
 
+Data (SQLite, Qdrant, uploads) is stored in `./data`. Inside the container, Ollama is reached at `http://host.docker.internal:11434`, so run Ollama on the host.
+
 ---
 
-## 🔒 Security & Administrative Authorization
+## CLI
 
-### Separate Administrator & User Authentication
-NexusAI enforces two strictly distinct account experiences:
-- **Normal Users (`/login`, `/register`)**: Standard registration unconditionally assigns `role='user'`. Normal users access only the conversational chat interface and their own isolated documents and memory. All administrator links, buttons, badges, and metrics are completely excluded from the user interface.
-- **Administrators (`/admin/login`, `/admin`)**: Administrator accounts cannot be created through public registration. They are provisioned securely via CLI bootstrap or environment variables. Administrators log in through the separate `/admin/login` portal, automatically receive the `admin` role, and access the dedicated information-dense Administrator Command Center while also retaining the ability to jump into the regular chat workspace.
-
-### Administrator Provisioning CLI
 ```bash
-# Securely bootstrap or update an administrator account:
-python -m nexusai.auth.bootstrap --email admin@nexusai.local --password "YourSecureAdminPassword!" --name "Lead Administrator"
+nexusai info                       # system status
+nexusai config                     # show active configuration (secrets masked)
+nexusai ingest ./docs/report.pdf   # index a file or folder
+nexusai query "What does the report say about Q3 revenue?"
+nexusai route "Summarise the trends in sales.csv"   # show which model/capability would be used
+nexusai eval --top-k 3             # retrieval evaluation
+nexusai benchmark --output benchmark_results.json
+nexusai serve                      # start the API and web app
 ```
 
-### Role-Based Backend Authorization (RBAC)
-- All administrative endpoints (`/api/admin/overview`, `/api/admin/system-health`, `/api/admin/performance`, `/api/admin/metrics`, `/api/admin/caching`, `/api/admin/cache-stats`, `/api/admin/evaluation`, `/api/admin/evaluations`, `/api/admin/logs`, `/api/admin/users`) strictly enforce `role == "admin"` derived from the database user record or a valid `X-Admin-Key` header.
-- If a normal user attempts to directly access any admin endpoint, the backend returns **HTTP 403 Forbidden**.
-- Public registration and profile modification payloads are sanitized to prevent privilege escalation attempts.
-- Session revocation (`POST /api/auth/logout`) blacklists the JWT `jti` in SQLite; revoked tokens immediately yield **HTTP 401 Unauthorized**.
+---
+
+## Testing
+
+```bash
+pytest
+```
+
+The suite has 109 tests across auth and multi-user isolation, deduplication, caching, ingestion, chunking, retrieval, routing, the RAG pipeline, tools, agents, evaluation, the developer API and code intelligence.
 
 ---
 
-## 📝 Verified Portfolio Resume Bullets
+## Benchmark results
 
-Based on verified capabilities and test-verified code:
+`nexusai benchmark` runs an 11-part evaluation and writes `benchmark_results.json`. Results from the included run (Apple Silicon, Python 3.11, in-memory vector store, 10 retrieval queries):
 
-- **Architected a unified, ChatGPT-style AI Assistant platform** combining local Ollama (`llama3.1:8b`) and cloud LLMs with real-time token-by-token streaming via Server-Sent Events (SSE) and Stop-Generation controls.
-- **Implemented Multi-User Role-Based Access Control (RBAC) & Dedicated Admin Dashboard** separating standard user flows (`/login`, `/register`) from isolated administrator portals (`/admin/login`, `/admin`), backed by CLI provisioning, token revocation, and 403-enforced backend boundaries.
-- **Implemented Persistent SQLite Conversation Memory** managing full message histories, contextual token budgeting, and date-grouped conversational threads (Today, Yesterday, Previous 7 Days, Older).
-- **Engineered an Intelligent Response Caching Engine** with SHA-256 multi-factor keying, yielding sub-millisecond response delivery (`0.09ms TTFT`) and automatic corpus invalidation upon document changes.
-- **Built Hybrid Retrieval with Reciprocal Rank Fusion (RRF)** combining dense Qdrant vector retrieval with sparse BM25 keyword matching and cross-encoder reranking.
-- **Instrumented Time to First Token (TTFT) and Latency Telemetry** distinguishing model TTFT from end-to-end delivery latency, reporting p50/p95 percentiles in a protected administrative monitoring suite.
-- **Validated 100% test coverage with 95 automated unit, integration, and security tests** executed in <25s with strict AST tool security and zero placeholder code.
+| Area | Metric | Result |
+| --- | --- | --- |
+| Retrieval | Hybrid Recall@3 | 95.0% |
+| Retrieval | BM25 MRR | 1.00 |
+| Answer quality | Mean faithfulness | 87.2% |
+| Answer quality | Citation precision | 100% |
+| Abstention | Out-of-domain questions correctly declined | 6 / 6 |
+| Routing | Classification accuracy | 88.9% (8 / 9) |
+| Tools | Tool tests passed | 7 / 7 |
+| Security | Injection and path-traversal probes blocked | 5 / 5 |
+| Resilience | Fallback on provider failure | Passed |
+| Cost | Local Ollama, per 1,000 queries | $0.00 |
+
+This is a small, controlled benchmark meant for regression checks, not a general accuracy claim.
+
+---
+
+## Project structure
+
+```
+nexusai/
+├── src/nexusai/
+│   ├── api/          # FastAPI app: chat, auth, admin, documents, OpenAI-compatible /v1
+│   ├── auth/         # bcrypt + JWT, FastAPI dependencies, admin bootstrap
+│   ├── chat/         # chat orchestration: routing, memory, retrieval, tools, streaming
+│   ├── db/           # SQLite repository: users, documents, conversations, cache
+│   ├── cache/        # user-scoped response cache
+│   ├── ingestion/    # file loaders and ingestion pipeline
+│   ├── chunking/     # chunking strategies with page metadata
+│   ├── embeddings/   # FastEmbed, OpenAI and mock embeddings
+│   ├── retrieval/    # Qdrant store, hybrid search, query rewriting, reranking
+│   ├── rag/          # answer generation, citations, groundedness check
+│   ├── models/       # model gateway and router
+│   ├── tools/        # calculator, CSV analysis, document and codebase search
+│   ├── agents/       # LangGraph ReAct agents
+│   ├── code/         # Tree-sitter parsing, indexing, secret filter, patches
+│   ├── evaluation/   # metrics and benchmark suite
+│   ├── config.py     # settings from environment / .env
+│   └── cli.py        # nexusai command
+├── frontend/         # React + TypeScript web app
+├── vscode-extension/ # VS Code extension
+├── tests/            # pytest suite
+├── Dockerfile
+└── docker-compose.yml
+```
+
+---
+
+## VS Code extension
+
+```bash
+cd vscode-extension
+npm install
+npm run compile
+```
+
+Open the folder in VS Code and press `F5` to launch it. In the settings, set `nexusai.serverUrl` (default `http://localhost:8000`) and `nexusai.apiKey` (a developer key created in the NexusAI web app).
+
+---
+
+## Author
+
+**Vinayak Bhat** · [GitHub](https://github.com/vinayakbhat19) · [LinkedIn](https://www.linkedin.com/in/vinayakbhat19)
