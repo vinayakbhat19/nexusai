@@ -7,25 +7,24 @@
 ![React](https://img.shields.io/badge/frontend-React%20%2B%20TypeScript-61DAFB)
 ![LangGraph](https://img.shields.io/badge/agents-LangGraph-orange)
 ![Qdrant](https://img.shields.io/badge/vector%20DB-Qdrant-red)
-![Tests](https://img.shields.io/badge/tests-149-brightgreen)
+![Tests](https://img.shields.io/badge/tests-165-brightgreen)
 
-NexusAI is a ChatGPT-style assistant you can run on your own machine. It answers from a local LLM through Ollama (`llama3.1:8b` by default) or from cloud models (Gemini, OpenAI), and grounds answers in documents you upload, with citations. Each user has their own account, conversations, documents and cache, and an admin console tracks latency, cache use and system health.
+NexusAI is a ChatGPT-style assistant you can run on your own machine. It answers from a local LLM through Ollama (`llama3.1:8b` by default) or from cloud models (`gemini-3.1-flash-lite` default for Gemini, OpenAI, OpenRouter), and grounds answers in documents you upload, with inline citations. Each user has their own account, conversations, documents and cache, and an admin console + Grafana/Prometheus/Langfuse stack tracks latency, TTFT, cache use, and system health.
 
 ---
 
-## Features
+## Features & Recent Achievements
 
-- **Chat with streaming** – token-by-token responses over Server-Sent Events, with a stop button and conversation history grouped by date.
-- **Document Q&A (hybrid RAG)** – upload PDF, DOCX, CSV, Markdown or TXT files. Retrieval combines Qdrant vector search and BM25 keyword search (Reciprocal Rank Fusion), then reranks with a cross-encoder. Answers cite their sources and a groundedness check flags unsupported claims.
-- **Model routing** – a rule-based router picks the model and capabilities for each request (direct answer, RAG or tools) and explains its choice. If a provider fails, it falls back automatically.
-- **Tool-using agents** – LangGraph agents can call a safe calculator (AST-based, no `eval`), CSV analysis, document search and codebase search, with step limits.
-- **Multi-user accounts** – bcrypt password hashing, JWT sessions with logout revocation, and strict per-user isolation of conversations, documents, retrieval results and cache.
-- **Document deduplication** – each upload is fingerprinted with SHA-256. Identical content is indexed once and shared, and files and vectors are removed only when the last user deletes them (reference counting).
-- **Response cache** – cache keys include the user and their document set, and are invalidated when documents change.
-- **Admin console** – separate admin login (admins cannot self-register), with Time-to-First-Token and latency percentiles, cache stats, evaluation results, logs and user management. Admin endpoints return `403` to normal users.
-- **Developer API** – OpenAI-compatible endpoints (`/v1/chat/completions`, `/v1/models`, `/v1/embeddings`) with per-user API keys.
-- **Code intelligence** – Tree-sitter parsing, incremental repo indexing that respects `.gitignore` and masks secrets, code explanation and review, and patch previews that need explicit approval.
-- **VS Code extension** – sidebar chat plus commands to explain code, find bugs, generate tests and explain a workspace's architecture.
+- **Chat with streaming & ergonomics** – async token-by-token responses over Server-Sent Events, a **Copy** button on every user prompt and assistant response, **Retry** buttons on user prompts and `Connection Notice` errors, and persistent conversation history.
+- **Auto-expanding pasteable composer & live voice typing** – the composer grows automatically as text expands, accepts pasted documents, screenshots, images, audio, and code directly from the clipboard (`Cmd+V`/`Ctrl+V`), shows a loading spinner in the send button while indexing, and integrates **real-time voice typing** (live Web Audio 18-bar waveform + instant Web Speech typing into the message box, with `/api/audio/transcribe` using Gemini Audio primary and lazy-loaded local `faster-whisper` `tiny` int8 backup).
+- **Universal LangChain & multimodal ingestion** – upload **PDF, TXT, MD, DOCX, CSV, TSV, Excel (`.xlsx`/`.xls`), Images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.tiff`, `.svg`), Audio (`.mp3`, `.wav`, `.m4a`, `.aac`, `.ogg`, `.flac`, `.webm`, `.opus`), Code/Markup, and `.zip` archives**. Uses LangChain `TextLoader`, `CSVLoader`, and `PyPDFLoader` (fast no-OCR PDF default; optional `ENABLE_PDF_OCR=true`), `openpyxl` `ExcelLoader`, `AudioLoader` (Gemini + local `faster-whisper` backup), `ImageLoader` (RapidOCR headless OpenCV + metadata fallback), and micro-batched FastEmbed (`batch_size=8`) / Qdrant (`batch_size=16`) indexing to prevent OOM spikes.
+- **Persistent document tags & right-side split-pane Preview** – uploaded files stay tagged inside chat bubbles (live and across reloaded conversation history) with a **Preview** button that opens a docked right-hand split pane (`<iframe>` for PDFs/text/tables, responsive `<img>` for photos, and `<audio controls>` for audio) without leaving the chat.
+- **Hybrid RAG & Qdrant v1.13.4** – combines standalone Qdrant vector search (with `/points/search` REST 404 fallback) and BM25 keyword search (Reciprocal Rank Fusion), query embedding LRU caching (`CachedEmbeddings`), and a bounded cross-encoder reranker (`max_candidates=20`). Answers cite sources and run a groundedness check.
+- **Model routing & live web search** – a rule-based router classifies `"search the web"`, URLs, code, math, and research queries, routes `TOOL_CALL` / `RESEARCH` tasks to Gemini when configured, executes DuckDuckGo `WebSearchTool` / SSRF-guarded `WebFetchTool`, and refuses to fabricate search citations when live results are empty.
+- **Tool-using agents** – LangGraph agents can call a safe AST calculator, CSV analysis, document search, codebase search, web search/fetch, and hardened Docker-isolated `CodeExecTool` (`--network=none`, `--read-only`) under weighted `ToolBudget` limits.
+- **Multi-user accounts & deduplication** – bcrypt password hashing, JWT sessions with logout revocation, SHA-256 content deduplication with reference counting, Redis-backed user-scoped response caching & rate limiting, and strict per-user isolation.
+- **Admin console & observability** – separate admin login (`/admin/login`), TTFT and latency percentiles, 11-dimension benchmark matrix, Prometheus `/metrics` with ingestion queue-depth alerts, Grafana dashboards, and self-hosted Langfuse tracing.
+- **Developer API, Code intelligence & VS Code extension** – OpenAI-compatible `/v1/chat/completions`, `/v1/models`, `/v1/embeddings`, Tree-sitter parsing, incremental repo indexing with secret masking, and VS Code sidebar commands.
 
 ---
 
@@ -66,8 +65,8 @@ flowchart TD
 | --- | --- |
 | Backend | Python 3.11+, FastAPI (Async SSE), Pydantic, Click CLI, PostgreSQL + Alembic (SQLite dev fallback) |
 | Cache & State | Redis (Response Cache, Rate Limiter, Cross-Instance Invalidation) |
-| AI / RAG | LangGraph, Qdrant Server, BM25 (`rank-bm25`), FastEmbed (`BAAI/bge-small-en-v1.5`), Cross-Encoder Reranker, RapidOCR |
-| Models | Ollama (`llama3.1:8b`), Google Gemini, OpenAI, OpenRouter, deterministic mock |
+| AI / RAG | LangGraph, LangChain Community Loaders (`TextLoader`, `CSVLoader`, `PyPDFLoader`), `openpyxl`, Qdrant Server (`v1.13.4`), BM25 (`rank-bm25`), FastEmbed (`BAAI/bge-small-en-v1.5`, micro-batched), Cross-Encoder Reranker, RapidOCR (headless OpenCV), `faster-whisper` (`tiny` backup) |
+| Models | Ollama (`llama3.1:8b`), Google Gemini (`gemini-3.1-flash-lite` default), OpenAI, OpenRouter, deterministic mock |
 | Frontend | React, TypeScript, Vite (Foxy Chat AI UI) |
 | Observability | Prometheus (`/metrics` + Queue-Depth Alerts), Grafana, Langfuse, RAGAS / DeepEval CI Gates |
 | Auth & Security | bcrypt, PyJWT, SSRF DNS/IP Guard, Output Sanitizer, `<untrusted_data>` isolation |
@@ -172,26 +171,29 @@ nexusai serve                      # start the API and web app
 pytest
 ```
 
-The suite has 147+ tests across auth and multi-user isolation, deduplication, caching, ingestion, chunking, retrieval, routing, the RAG pipeline, sandboxed tools (`code_exec`, `web_search`, `web_fetch` SSRF), agents, evaluation, prompt injection defense, the developer API, and code intelligence.
+The suite has **165 tests** (`165 passed`) across auth and multi-user isolation, deduplication, caching, universal ingestion (LangChain PDF/Text/CSV, Excel, OCR, audio/Whisper backup, zip archives), chunking, micro-batched Qdrant retrieval & 404 fallback, routing, the RAG pipeline, sandboxed tools (`code_exec`, `web_search`, `web_fetch` SSRF), agents, evaluation, prompt injection defense, migrations, the developer API, and code intelligence.
 
 ---
 
-## Benchmark results
+## Benchmark & Latency Results
 
-`nexusai benchmark` runs an 11-part evaluation and writes `benchmark_results.json`. Results from the included run (Apple Silicon, Python 3.11, in-memory vector store, mock embeddings/LLM, 54 total queries — 34 in-domain + 20 out-of-domain):
+`nexusai benchmark` runs an 11-part evaluation and writes `benchmark_results.json`. Measured results from the included run (Apple Silicon, Python 3.11, in-memory vector store, mock embeddings/LLM, 54 total queries — 34 in-domain + 20 out-of-domain):
 
 | Area | Metric | Result |
 | --- | --- | --- |
-| Retrieval | Hybrid Recall@3 | 98.5% |
-| Retrieval | BM25 MRR | 1.00 |
-| Answer quality | Mean faithfulness | 87.5% |
-| Answer quality | Citation precision | 100% |
-| Abstention | Out-of-domain questions correctly declined | 12 / 20 |
-| Routing | Classification accuracy | 88.9% (8 / 9) |
-| Tools | Tool tests passed | 7 / 7 |
-| Security | Injection and path-traversal probes blocked | 5 / 5 |
-| Resilience | Fallback on provider failure | Passed |
-| Cost | Local Ollama, per 1,000 queries | $0.00 |
+| Retrieval quality | Hybrid Recall@3 / MRR | **98.53%** / **0.9706** |
+| Retrieval quality | Dense Recall@3 / Avg Latency | **97.06%** / **0.17 ms** |
+| Retrieval quality | BM25 MRR / Avg Latency | **1.00** / **0.04 ms** |
+| Retrieval latency | End-to-end Retrieval p50 / p95 / Mean | **0.49 ms** / **0.55 ms** / **0.48 ms** |
+| Retrieval throughput | Evaluation Retrieval QPS | **2,090.39 QPS** |
+| Answer quality | Mean faithfulness | **87.45%** |
+| Answer quality | Citation precision | **100%** |
+| Abstention | Out-of-domain questions correctly declined | **12 / 20** |
+| Routing | Classification accuracy | **88.9% (8 / 9)** |
+| Tools | Tool tests passed | **7 / 7** |
+| Security | Injection and path-traversal probes blocked | **5 / 5** |
+| Resilience | Fallback on provider failure | **Passed** |
+| Cost | Local Ollama, per 1,000 queries | **$0.00** |
 
 This is a small, controlled benchmark meant for regression checks, not a general accuracy claim.
 
