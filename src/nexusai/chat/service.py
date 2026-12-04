@@ -93,6 +93,12 @@ class UnifiedChatService:
         """Encapsulate external content in untrusted data boundaries for prompt defense."""
         return wrap_untrusted_data(content, source=source, identifier=identifier)
 
+    @staticmethod
+    def _clean_source_name(metadata: Dict[str, Any]) -> str:
+        raw = metadata.get("display_filename") or metadata.get("filename") or metadata.get("source") or "Document"
+        name = str(raw).replace("\\", "/").rsplit("/", 1)[-1]
+        return re.sub(r"^[0-9a-f]{8}_", "", name) or "Document"
+
     def _extract_citations(self, answer: str, lookup: Dict[int, Any]) -> List[Citation]:
         matches = re.findall(r"\[(?:Source\s*)?(\d+)(?::[^\]]*)?\]", answer)
         citations: List[Citation] = []
@@ -103,33 +109,18 @@ class UnifiedChatService:
             if idx in lookup and idx not in seen:
                 seen.add(idx)
                 res = lookup[idx]
-                source = res.chunk.metadata.get("source") or res.chunk.metadata.get("filename") or "Document"
+                source = self._clean_source_name(res.chunk.metadata)
                 page = res.chunk.metadata.get("page")
                 clean_text = re.sub(r"\s+", " ", res.chunk.content).strip()
                 snippet = clean_text[:160] + "..." if len(clean_text) > 160 else clean_text
                 citations.append(
                     Citation(
-                        source=str(source),
+                        source=source,
                         chunk_id=res.chunk.id,
                         page=page,
                         snippet=snippet,
                     )
                 )
-
-        if not citations and lookup:
-            top_res = lookup[1]
-            source = top_res.chunk.metadata.get("source") or "Document"
-            page = top_res.chunk.metadata.get("page")
-            clean_text = re.sub(r"\s+", " ", top_res.chunk.content).strip()
-            snippet = clean_text[:160] + "..." if len(clean_text) > 160 else clean_text
-            citations.append(
-                Citation(
-                    source=str(source),
-                    chunk_id=top_res.chunk.id,
-                    page=page,
-                    snippet=snippet,
-                )
-            )
 
         return citations
 

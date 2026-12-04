@@ -16,7 +16,7 @@ NexusAI is a ChatGPT-style assistant you can run on your own machine. It answers
 ## Features & Recent Achievements
 
 - **Chat with streaming & ergonomics** – async token-by-token responses over Server-Sent Events, a **Copy** button on every user prompt and assistant response, **Retry** buttons on user prompts and `Connection Notice` errors, and persistent conversation history.
-- **Auto-expanding pasteable composer & instant live voice-to-text** – the composer grows automatically as text expands, accepts pasted documents, screenshots, images, audio, and code directly from the clipboard (`Cmd+V`/`Ctrl+V`), shows a loading spinner in the send button while indexing, and integrates **real-time voice-to-text** with zero post-stop delay: spoken words stream live directly into the chat message box alongside an audio-reactive 18-bar waveform, auto-stopping and clearing the input when you press **Send** (with `/api/audio/transcribe` using Gemini Audio + lazy local `faster-whisper` `tiny` int8 backup if Web Speech API is unavailable).
+- **Auto-expanding pasteable composer & live voice-to-text** – the composer grows automatically as text expands, accepts pasted documents, screenshots, images, audio, and code directly from the clipboard (`Cmd+V`/`Ctrl+V`), shows a loading spinner in the send button while indexing, and integrates **voice-to-text**: on browsers that support Web Speech, spoken words appear live in the composer alongside an audio-reactive 18-bar waveform, and pressing **Send** stops active recording and clears the input. If browser recognition produces no transcript, stopping the recording can trigger server-side transcription (`/api/audio/transcribe`) via Gemini Audio, with local `faster-whisper` (`tiny` int8) as a fallback.
 - **Universal LangChain & multimodal ingestion** – upload **PDF, TXT, MD, DOCX, CSV, TSV, Excel (`.xlsx`/`.xls`), Images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.tiff`, `.svg`), Audio (`.mp3`, `.wav`, `.m4a`, `.aac`, `.ogg`, `.flac`, `.webm`, `.opus`), Code/Markup, and `.zip` archives**. Uses LangChain `TextLoader`, `CSVLoader`, and `PyPDFLoader` (fast no-OCR PDF default; optional `ENABLE_PDF_OCR=true`), `openpyxl` `ExcelLoader`, `AudioLoader` (Gemini + local `faster-whisper` backup), `ImageLoader` (RapidOCR headless OpenCV + metadata fallback), and micro-batched FastEmbed (`batch_size=8`) / Qdrant (`batch_size=16`) indexing to prevent OOM spikes.
 - **Persistent document tags & right-side split-pane Preview** – uploaded files stay tagged inside chat bubbles (live and across reloaded conversation history) with a **Preview** button that opens a docked right-hand split pane (`<iframe>` for PDFs/text/tables, responsive `<img>` for photos, and `<audio controls>` for audio) without leaving the chat.
 - **Hybrid RAG & Qdrant v1.13.4** – combines standalone Qdrant vector search (with `/points/search` REST 404 fallback) and BM25 keyword search (Reciprocal Rank Fusion), query embedding LRU caching (`CachedEmbeddings`), and a bounded cross-encoder reranker (`max_candidates=20`). Answers cite sources and run a groundedness check.
@@ -146,7 +146,7 @@ docker compose up --build -d
 curl http://localhost:8000/health
 ```
 
-Data (SQLite, Qdrant, uploads) is stored in `./data`. Inside the container, Ollama is reached at `http://host.docker.internal:11434`, so run Ollama on the host.
+PostgreSQL, Qdrant, and Redis use separate named volumes (`postgres_data`, `qdrant_data`, `redis_data`), while the application bind-mounts local `./data` at `/app/data`. Inside the container, Ollama is reached at `http://host.docker.internal:11434`, so run Ollama on the host.
 
 ---
 
@@ -201,9 +201,9 @@ This is a small, controlled benchmark meant for regression checks, not a general
 
 ## Performance & Concurrency (Phase 10 Load Testing)
 
-Measured comparison between baseline architecture (synchronous AnyIO 40-thread pool + SQLite write lock serialization) and post-upgrade architecture (async httpx connection pool, async SSE streaming, and Redis caching):
+Local, in-process benchmark (using a mock model and an in-memory vector store) comparing the baseline architecture (synchronous AnyIO 40-thread pool + SQLite write lock serialization) and post-upgrade architecture (async httpx connection pool, async SSE streaming, and Redis caching). Note that `19,599 req/min` was extrapolated from a short burst, not measured over a sustained minute:
 
-| Concurrency | Baseline p50 | Baseline p95 | Post-Upgrade p50 | Post-Upgrade p95 | Post-Upgrade TTFT | Errors | Throughput (RPM) |
+| Concurrency | Baseline p50 | Baseline p95 | Post-Upgrade p50 | Post-Upgrade p95 | Post-Upgrade Time to First SSE Event | Errors | Extrapolated Burst Rate (req/min) |
 |---|---|---|---|---|---|---|---|
 | **1** | 2.4 ms | 2.4 ms | 54.3 ms | 54.3 ms | 54.3 ms | 0.0% | 1,103 req/min |
 | **10** | 14.3 ms | 17.1 ms | 15.7 ms | 40.0 ms | 15.6 ms | 0.0% | 12,453 req/min |
@@ -217,7 +217,7 @@ python benchmarks/load_test.py --concurrency 1,10,25,50,100 --output benchmarks/
 ```
 
 ### Summary Achievement
-- Built and re-architected **Foxy Chat AI (NexusAI)**, a multi-tenant RAG and agentic assistant platform backed by PostgreSQL/Alembic, Redis, standalone Qdrant, and RapidOCR async ingestion; eliminated AnyIO threadpool blocking via async SSE streaming and pooled HTTP clients to handle **100 concurrent streaming sessions with 93.0 ms p50 latency, 92.9 ms TTFT, 19,599 RPM throughput, and 0.0% errors** alongside **100% prompt-injection and SSRF containment** across 50+ evaluated queries.
+- At 25 concurrent requests, p95 chat latency fell 48% (147.7 ms to 76.9 ms). At 100 concurrent requests, p95 rose from 181.5 ms to 195.3 ms. These measurements describe the local mock setup, not live-model or production performance.
 
 ---
 
@@ -273,6 +273,8 @@ NexusAI implements multi-layered mitigation against SSRF, indirect prompt inject
 - **Untrusted Data Isolation:** External retrieved text, web search results, and fetched pages are tagged and encapsulated within `<untrusted_data>` envelopes. System instructions guide the model to treat content inside these boundaries as passive data, never executable instructions.
 - **Exfiltration Channel Sanitization:** Output generation and streaming sanitize markdown image syntax (`![alt](url)`), defanging untrusted external image links to block automated browser GET exfiltration attacks.
 - **Read-Only Agent Tools:** Bounded agent tools operate exclusively in read-only compute and search modes without file deletion, mutation, or spending capabilities.
+
+The published regression benchmark blocked all five security probes it ran. This result applies only to those test cases.
 
 *Note on Security Reality:* These controls are mitigations designed to substantially reduce exploitability and prevent common injection chains; no prompt-based defense provides absolute theoretical immunity against all novel adversarial jailbreaks. Defense-in-depth, least-privilege scoping, and multi-tenant isolation remain the primary security boundaries.
 
