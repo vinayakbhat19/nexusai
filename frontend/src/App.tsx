@@ -232,7 +232,7 @@ export function App() {
   const speechRecRef = useRef<any>(null);
   const speechTranscriptRef = useRef<string>("");
   const voiceBasePromptRef = useRef<string>("");
-  const [liveVoicePreview, setLiveVoicePreview] = useState<string>("");
+  const skipVoiceOverwriteRef = useRef<boolean>(false);
 
   // Modals & Panels
   const [showAuthModal, setShowAuthModal] = useState(false);
@@ -441,7 +441,7 @@ export function App() {
     setStreamError(null);
     speechTranscriptRef.current = "";
     voiceBasePromptRef.current = inputPrompt.trim();
-    setLiveVoicePreview("");
+    skipVoiceOverwriteRef.current = false;
     recordedChunksRef.current = [];
 
     try {
@@ -483,13 +483,13 @@ export function App() {
           rec.interimResults = true;
           rec.lang = "en-US";
           rec.onresult = (evt: any) => {
+            if (skipVoiceOverwriteRef.current) return;
             let full = "";
             for (let i = 0; i < evt.results.length; i++) {
               full += evt.results[i][0].transcript + " ";
             }
             const cleanLive = full.trim();
             speechTranscriptRef.current = cleanLive;
-            setLiveVoicePreview(cleanLive);
             const base = voiceBasePromptRef.current;
             setInputPrompt(base ? `${base} ${cleanLive}`.trim() : cleanLive);
           };
@@ -521,7 +521,11 @@ export function App() {
         const ext = mimeType.includes("mp4") ? "m4a" : mimeType.includes("ogg") ? "ogg" : "webm";
         const blob = new Blob(recordedChunksRef.current, { type: mimeType });
         cleanupVoiceResources();
-        setLiveVoicePreview("");
+
+        if (skipVoiceOverwriteRef.current) {
+          skipVoiceOverwriteRef.current = false;
+          return;
+        }
 
         const liveText = speechTranscriptRef.current.trim();
         if (liveText) {
@@ -564,10 +568,12 @@ export function App() {
     }
   };
 
-  const stopVoiceRecording = () => {
+  const stopVoiceRecording = (skipOverwrite: boolean = false) => {
+    skipVoiceOverwriteRef.current = skipOverwrite;
     setIsRecordingVoice(false);
     if (speechRecRef.current) {
       try {
+        speechRecRef.current.onresult = null;
         speechRecRef.current.stop();
       } catch {
         // ignore
@@ -599,6 +605,10 @@ export function App() {
       isTranscribingVoice
     ) {
       return;
+    }
+
+    if (isRecordingVoice) {
+      stopVoiceRecording(true);
     }
 
     const query =
@@ -1555,11 +1565,7 @@ export function App() {
                   ))}
                 </div>
                 <span className="voice-wave-label">
-                  {isTranscribingVoice
-                    ? "Finishing transcription..."
-                    : liveVoicePreview
-                    ? `Live: "${liveVoicePreview}"`
-                    : "Listening... Speak now"}
+                  {isTranscribingVoice ? "Finishing transcription..." : "Listening... Speak now"}
                 </span>
               </div>
             )}
@@ -1716,8 +1722,8 @@ export function App() {
                 <button
                   type="button"
                   className="voice-record-btn recording"
-                  onClick={stopVoiceRecording}
-                  title="Stop recording and turn into text"
+                  onClick={() => stopVoiceRecording(false)}
+                  title="Stop recording"
                 >
                   <Square size={14} />
                 </button>
