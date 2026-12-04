@@ -144,6 +144,16 @@ export interface ConversationItem {
   messages?: ChatMessageItem[];
 }
 
+export interface ChatAttachment {
+  document_id?: string;
+  id?: string;
+  type?: string;
+  filename: string;
+  file_size?: number;
+  file_size_bytes?: number;
+  file_extension?: string;
+}
+
 export interface ChatMessageItem {
   id: string;
   conversation_id?: string;
@@ -151,7 +161,7 @@ export interface ChatMessageItem {
   content: string;
   timestamp?: string;
   created_at?: string;
-  attachments?: Array<{ filename: string; file_size_bytes?: number; file_extension?: string }>;
+  attachments?: ChatAttachment[];
   citations?: Citation[];
   metadata?: Record<string, any>;
   responseMeta?: {

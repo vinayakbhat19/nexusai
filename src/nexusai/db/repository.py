@@ -6,7 +6,6 @@ import hashlib
 import json
 import logging
 import secrets
-import sqlite3
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -15,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from nexusai.auth.security import hash_password
 from nexusai.config import get_settings
+from nexusai.db.connection import DatabasePool, WrappedConnection
 
 logger = logging.getLogger(__name__)
 
@@ -29,22 +29,16 @@ class ConversationRepository:
     _instance: Optional[ConversationRepository] = None
     _lock = threading.Lock()
 
-    def __init__(self, db_path: Optional[Path] = None) -> None:
+    def __init__(self, db_path: Optional[Path] = None, database_url: Optional[str] = None) -> None:
         settings = get_settings()
         self.db_path = Path(db_path or settings.db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._local = threading.local()
+        self.database_url = database_url or settings.database_url
+        self.pool = DatabasePool(database_url=self.database_url, db_path=self.db_path)
         self._init_db()
 
-    def _get_connection(self) -> sqlite3.Connection:
-        if not hasattr(self._local, "conn") or self._local.conn is None:
-            conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA synchronous = NORMAL")
-            self._local.conn = conn
-        return self._local.conn
+    def _get_connection(self) -> WrappedConnection:
+        return self.pool.get_connection()
 
     def _init_db(self) -> None:
         """Create tables if they don't already exist."""
@@ -160,21 +154,6 @@ class ConversationRepository:
                 )
             """)
 
-            # Migrations for existing tables if upgraded
-            cursor = conn.cursor()
-
-            def ensure_col(table_name: str, col_name: str, col_def: str):
-                try:
-                    cols = [r[1] for r in cursor.execute(f"PRAGMA table_info({table_name})").fetchall()]
-                    if col_name not in cols:
-                        cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
-                except Exception:
-                    pass
-
-            ensure_col("conversations", "user_id", "TEXT NOT NULL DEFAULT 'default_user'")
-            ensure_col("response_cache", "user_id", "TEXT NOT NULL DEFAULT ''")
-            ensure_col("telemetry_logs", "user_id", "TEXT")
-
             conn.execute("CREATE INDEX IF NOT EXISTS idx_cache_user ON response_cache(user_id)")
 
             # Telemetry
@@ -271,6 +250,22 @@ class ConversationRepository:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_code_patches_user ON code_patches(user_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_code_patches_status ON code_patches(status)")
 
+            # Phase 9 Nightly Evaluation Scores
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS eval_scores (
+                    id TEXT PRIMARY KEY,
+                    run_type TEXT NOT NULL DEFAULT 'nightly',
+                    retrieval_recall_at_3 REAL NOT NULL,
+                    faithfulness REAL NOT NULL,
+                    abstention_accuracy REAL NOT NULL,
+                    security_containment REAL NOT NULL,
+                    total_queries INTEGER NOT NULL DEFAULT 0,
+                    details_json TEXT DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                )
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_eval_scores_created ON eval_scores(created_at DESC)")
+
     # -------------------------------------------------------------------------
     # User Account Management
     # -------------------------------------------------------------------------
@@ -311,26 +306,26 @@ class ConversationRepository:
 
     def get_user_by_email(self, email: str) -> Optional[Dict[str, Any]]:
         """Retrieve user account by email address."""
-        conn = self._get_connection()
-        cursor = conn.execute(
-            "SELECT id, email, name, hashed_password, role, created_at, updated_at FROM users WHERE email = ?",
-            (email.strip().lower(),),
-        )
-        row = cursor.fetchone()
-        return dict(row) if row else None
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                "SELECT id, email, name, hashed_password, role, created_at, updated_at FROM users WHERE email = ?",
+                (email.strip().lower(),),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
 
     def get_user_by_id(self, user_id: str, include_password: bool = False) -> Optional[Dict[str, Any]]:
         """Retrieve user account by user ID."""
-        conn = self._get_connection()
         fields = "id, email, name, role, created_at, updated_at"
         if include_password:
             fields += ", hashed_password"
-        cursor = conn.execute(
-            f"SELECT {fields} FROM users WHERE id = ?",
-            (user_id,),
-        )
-        row = cursor.fetchone()
-        return dict(row) if row else None
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                f"SELECT {fields} FROM users WHERE id = ?",
+                (user_id,),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
 
     def update_user_password(self, user_id: str, new_password: str) -> bool:
         """Update user hashed password."""
@@ -395,17 +390,17 @@ class ConversationRepository:
 
     def list_users(self, limit: int = 100) -> List[Dict[str, Any]]:
         """List registered user accounts with administrative metadata (excluding password hashes)."""
-        conn = self._get_connection()
-        cursor = conn.execute(
-            """
-            SELECT id, email, name, role, created_at, updated_at
-            FROM users
-            ORDER BY created_at DESC
-            LIMIT ?
-            """,
-            (limit,),
-        )
-        return [dict(row) for row in cursor.fetchall()]
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                """
+                SELECT id, email, name, role, created_at, updated_at
+                FROM users
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            )
+            return [dict(row) for row in cursor.fetchall()]
 
     def set_user_role(self, user_id: str, role: str) -> bool:
         """Update role for a user account (restricted to admin actions)."""
@@ -424,8 +419,7 @@ class ConversationRepository:
         """Completely delete user account, conversations, and unshare unreferenced documents."""
         # Find all documents owned by user
         user_docs = self.get_user_documents(user_id)
-        conn = self._get_connection()
-        with conn:
+        with self._get_connection() as conn:
             # Delete user documents associations
             conn.execute("DELETE FROM user_documents WHERE user_id = ?", (user_id,))
             # Delete conversations & messages (cascaded by foreign key)
@@ -436,15 +430,14 @@ class ConversationRepository:
             cursor = conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
             deleted = cursor.rowcount > 0
 
-        # Prune documents that have 0 remaining references
-        for doc in user_docs:
-            doc_id = doc["document_id"]
-            ref_cursor = conn.execute("SELECT COUNT(*) as count FROM user_documents WHERE document_id = ?", (doc_id,))
-            count = ref_cursor.fetchone()["count"]
-            if count == 0:
-                with conn:
+            # Prune documents that have 0 remaining references
+            for doc in user_docs:
+                doc_id = doc["document_id"]
+                ref_cursor = conn.execute("SELECT COUNT(*) as count FROM user_documents WHERE document_id = ?", (doc_id,))
+                count = ref_cursor.fetchone()["count"]
+                if count == 0:
                     conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
-                logger.info(f"Pruned unreferenced document '{doc_id}' following user deletion.")
+                    logger.info(f"Pruned unreferenced document '{doc_id}' following user deletion.")
 
         return deleted
 
@@ -454,15 +447,18 @@ class ConversationRepository:
         conn = self._get_connection()
         with conn:
             conn.execute(
-                "INSERT OR REPLACE INTO revoked_tokens (jti, user_id, revoked_at) VALUES (?, ?, ?)",
+                """
+                INSERT INTO revoked_tokens (jti, user_id, revoked_at) VALUES (?, ?, ?)
+                ON CONFLICT (jti) DO UPDATE SET user_id = EXCLUDED.user_id, revoked_at = EXCLUDED.revoked_at
+                """,
                 (jti, user_id, now),
             )
 
     def is_token_revoked(self, jti: str) -> bool:
         """Check if JWT JTI has been revoked."""
-        conn = self._get_connection()
-        cursor = conn.execute("SELECT 1 FROM revoked_tokens WHERE jti = ?", (jti,))
-        return cursor.fetchone() is not None
+        with self._get_connection() as conn:
+            cursor = conn.execute("SELECT 1 FROM revoked_tokens WHERE jti = ?", (jti,))
+            return cursor.fetchone() is not None
 
     # -------------------------------------------------------------------------
     # Document Content & Deduplication Management
@@ -470,19 +466,35 @@ class ConversationRepository:
 
     def get_document_by_content_hash(self, content_hash: str) -> Optional[Dict[str, Any]]:
         """Look up shared processed document content by SHA-256 hash."""
-        conn = self._get_connection()
-        cursor = conn.execute(
-            """
-            SELECT id, content_hash, storage_path, file_size_bytes, file_extension,
-                   total_documents_parsed, total_chunks, extractor_version,
-                   chunk_size, chunk_overlap, embedding_model, indexed_status, created_at
-            FROM documents
-            WHERE content_hash = ?
-            """,
-            (content_hash,),
-        )
-        row = cursor.fetchone()
-        return dict(row) if row else None
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                """
+                SELECT id, content_hash, storage_path, file_size_bytes, file_extension,
+                       total_documents_parsed, total_chunks, extractor_version,
+                       chunk_size, chunk_overlap, embedding_model, indexed_status, created_at
+                FROM documents
+                WHERE content_hash = ?
+                """,
+                (content_hash,),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    def get_document(self, document_id: str) -> Optional[Dict[str, Any]]:
+        """Look up shared processed document content by primary ID."""
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                """
+                SELECT id, content_hash, storage_path, file_size_bytes, file_extension,
+                       total_documents_parsed, total_chunks, extractor_version,
+                       chunk_size, chunk_overlap, embedding_model, indexed_status, created_at
+                FROM documents
+                WHERE id = ?
+                """,
+                (document_id,),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
 
     def create_document(
         self,
@@ -544,8 +556,18 @@ class ConversationRepository:
     ) -> Dict[str, Any]:
         """Associate a processed shared document with a user account (idempotent)."""
         now = _utc_now_iso()
-        conn = self._get_connection()
-        with conn:
+        with self._get_connection() as conn:
+            u_check = conn.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not u_check:
+                conn.execute(
+                    """
+                    INSERT INTO users (id, email, name, hashed_password, role, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, 'user', ?, ?)
+                    ON CONFLICT (id) DO NOTHING
+                    """,
+                    (user_id, f"{user_id}@nexusai.local", "User", hash_password("default123"), now, now),
+                )
+
             cursor = conn.execute(
                 "SELECT id FROM user_documents WHERE user_id = ? AND document_id = ?",
                 (user_id, document_id),
@@ -574,63 +596,62 @@ class ConversationRepository:
 
     def get_user_documents(self, user_id: str) -> List[Dict[str, Any]]:
         """List all documents accessible to a user with content metadata."""
-        conn = self._get_connection()
-        cursor = conn.execute(
-            """
-            SELECT ud.id as association_id, ud.document_id, ud.document_id as id,
-                   ud.display_filename, ud.display_filename as filename, ud.uploaded_at,
-                   d.content_hash, d.file_size_bytes, d.file_extension, d.total_chunks,
-                   d.total_documents_parsed, d.indexed_status
-            FROM user_documents ud
-            JOIN documents d ON ud.document_id = d.id
-            WHERE ud.user_id = ?
-            ORDER BY ud.uploaded_at DESC
-            """,
-            (user_id,),
-        )
-        return [dict(r) for r in cursor.fetchall()]
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                """
+                SELECT ud.id as association_id, ud.document_id, ud.document_id as id,
+                       ud.display_filename, ud.display_filename as filename, ud.uploaded_at,
+                       d.content_hash, d.file_size_bytes, d.file_extension, d.total_chunks,
+                       d.total_documents_parsed, d.indexed_status
+                FROM user_documents ud
+                JOIN documents d ON ud.document_id = d.id
+                WHERE ud.user_id = ?
+                ORDER BY ud.uploaded_at DESC
+                """,
+                (user_id,),
+            )
+            return [dict(r) for r in cursor.fetchall()]
 
     def get_user_document_association(self, user_id: str, document_id: str) -> Optional[Dict[str, Any]]:
         """Verify user authorization for a document ID."""
-        conn = self._get_connection()
-        cursor = conn.execute(
-            """
-            SELECT ud.id, ud.user_id, ud.document_id, ud.display_filename, ud.uploaded_at,
-                   d.content_hash, d.storage_path
-            FROM user_documents ud
-            JOIN documents d ON ud.document_id = d.id
-            WHERE ud.user_id = ? AND ud.document_id = ?
-            """,
-            (user_id, document_id),
-        )
-        row = cursor.fetchone()
-        return dict(row) if row else None
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                """
+                SELECT ud.id, ud.user_id, ud.document_id, ud.display_filename, ud.uploaded_at,
+                       d.content_hash, d.storage_path
+                FROM user_documents ud
+                JOIN documents d ON ud.document_id = d.id
+                WHERE ud.user_id = ? AND ud.document_id = ?
+                """,
+                (user_id, document_id),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
 
     def get_authorized_document_ids(self, user_id: str) -> List[str]:
         """Retrieve list of document IDs authorized for user scoped retrieval."""
-        conn = self._get_connection()
-        cursor = conn.execute(
-            "SELECT document_id FROM user_documents WHERE user_id = ?",
-            (user_id,),
-        )
-        return [r["document_id"] for r in cursor.fetchall()]
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                "SELECT document_id FROM user_documents WHERE user_id = ?",
+                (user_id,),
+            )
+            return [r["document_id"] for r in cursor.fetchall()]
 
     def unlink_user_document(self, user_id: str, document_id: str) -> Dict[str, Any]:
         """Remove user access to a document; reports remaining references for reference-counted deletion."""
-        conn = self._get_connection()
-        with conn:
+        with self._get_connection() as conn:
             cursor = conn.execute(
                 "DELETE FROM user_documents WHERE user_id = ? AND document_id = ?",
                 (user_id, document_id),
             )
             deleted = cursor.rowcount > 0
 
-        # Check how many users still reference this document
-        ref_cursor = conn.execute(
-            "SELECT COUNT(*) as count FROM user_documents WHERE document_id = ?",
-            (document_id,),
-        )
-        remaining = ref_cursor.fetchone()["count"]
+            # Check how many users still reference this document
+            ref_cursor = conn.execute(
+                "SELECT COUNT(*) as count FROM user_documents WHERE document_id = ?",
+                (document_id,),
+            )
+            remaining = ref_cursor.fetchone()["count"]
 
         return {
             "unlinked": deleted,
@@ -667,8 +688,9 @@ class ConversationRepository:
             if not u_check:
                 conn.execute(
                     """
-                    INSERT OR IGNORE INTO users (id, email, name, hashed_password, role, created_at, updated_at)
+                    INSERT INTO users (id, email, name, hashed_password, role, created_at, updated_at)
                     VALUES (?, ?, ?, ?, 'user', ?, ?)
+                    ON CONFLICT (id) DO NOTHING
                     """,
                     (user_id, f"{user_id}@nexusai.local", "User", hash_password("default123"), now, now),
                 )
@@ -692,57 +714,58 @@ class ConversationRepository:
 
     def list_conversations(self, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """List conversations ordered by recency. If user_id is provided, strictly filter to that user."""
-        conn = self._get_connection()
-        if user_id:
-            cursor = conn.execute(
-                """
-                SELECT c.id, c.user_id, c.title, c.created_at, c.updated_at,
-                       (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) as message_count
-                FROM conversations c
-                WHERE c.user_id = ?
-                ORDER BY c.updated_at DESC
-                """,
-                (user_id,),
-            )
-        else:
-            cursor = conn.execute(
-                """
-                SELECT c.id, c.user_id, c.title, c.created_at, c.updated_at,
-                       (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) as message_count
-                FROM conversations c
-                ORDER BY c.updated_at DESC
-                """
-            )
-        return [dict(row) for row in cursor.fetchall()]
+        with self._get_connection() as conn:
+            if user_id:
+                cursor = conn.execute(
+                    """
+                    SELECT c.id, c.user_id, c.title, c.created_at, c.updated_at,
+                           (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) as message_count
+                    FROM conversations c
+                    WHERE c.user_id = ?
+                    ORDER BY c.updated_at DESC
+                    """,
+                    (user_id,),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    SELECT c.id, c.user_id, c.title, c.created_at, c.updated_at,
+                           (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) as message_count
+                    FROM conversations c
+                    ORDER BY c.updated_at DESC
+                    """
+                )
+            return [dict(row) for row in cursor.fetchall()]
 
     def get_conversation(self, conversation_id: str, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Retrieve conversation by ID along with its full ordered message history enforcing user ownership."""
-        conn = self._get_connection()
         query = "SELECT id, user_id, title, created_at, updated_at FROM conversations WHERE id = ?"
         params: list[Any] = [conversation_id]
         if user_id:
             query += " AND user_id = ?"
             params.append(user_id)
 
-        cursor = conn.execute(query, tuple(params))
-        conv = cursor.fetchone()
-        if not conv:
-            return None
+        with self._get_connection() as conn:
+            cursor = conn.execute(query, tuple(params))
+            conv = cursor.fetchone()
+            if not conv:
+                return None
 
-        conv_dict = dict(conv)
-        msg_cursor = conn.execute(
-            """
-            SELECT id, conversation_id, role, content, created_at,
-                   attachments_json, citations_json, metadata_json
-            FROM messages
-            WHERE conversation_id = ?
-            ORDER BY created_at ASC
-            """,
-            (conversation_id,),
-        )
+            conv_dict = dict(conv)
+            msg_cursor = conn.execute(
+                """
+                SELECT id, conversation_id, role, content, created_at,
+                       attachments_json, citations_json, metadata_json
+                FROM messages
+                WHERE conversation_id = ?
+                ORDER BY created_at ASC
+                """,
+                (conversation_id,),
+            )
+            rows = msg_cursor.fetchall()
 
         messages = []
-        for r in msg_cursor.fetchall():
+        for r in rows:
             messages.append(
                 {
                     "id": r["id"],
@@ -762,30 +785,27 @@ class ConversationRepository:
     def update_conversation_title(self, conversation_id: str, title: str, user_id: Optional[str] = None) -> bool:
         """Update conversation title enforcing ownership."""
         now = _utc_now_iso()
-        conn = self._get_connection()
         query = "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?"
         params: list[Any] = [title.strip(), now, conversation_id]
         if user_id:
             query += " AND user_id = ?"
             params.append(user_id)
 
-        with conn:
+        with self._get_connection() as conn:
             cursor = conn.execute(query, tuple(params))
             return cursor.rowcount > 0
 
     def delete_conversation(self, conversation_id: str, user_id: Optional[str] = None) -> bool:
         """Delete conversation and messages enforcing user ownership."""
-        conn = self._get_connection()
-        # Verify ownership first if user_id is provided
-        if user_id:
-            check = conn.execute(
-                "SELECT 1 FROM conversations WHERE id = ? AND user_id = ?",
-                (conversation_id, user_id),
-            ).fetchone()
-            if not check:
-                return False
+        with self._get_connection() as conn:
+            if user_id:
+                check = conn.execute(
+                    "SELECT 1 FROM conversations WHERE id = ? AND user_id = ?",
+                    (conversation_id, user_id),
+                ).fetchone()
+                if not check:
+                    return False
 
-        with conn:
             conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
             cursor = conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
             return cursor.rowcount > 0
@@ -820,8 +840,9 @@ class ConversationRepository:
                 # Ensure user exists
                 conn.execute(
                     """
-                    INSERT OR IGNORE INTO users (id, email, name, hashed_password, role, created_at, updated_at)
+                    INSERT INTO users (id, email, name, hashed_password, role, created_at, updated_at)
                     VALUES (?, ?, ?, ?, 'user', ?, ?)
+                    ON CONFLICT (id) DO NOTHING
                     """,
                     (user_id, f"{user_id}@nexusai.local", "User", hash_password("default123"), now, now),
                 )
@@ -853,18 +874,18 @@ class ConversationRepository:
 
     def get_recent_messages(self, conversation_id: str, limit: int = 10) -> List[Dict[str, Any]]:
         """Retrieve recent messages for contextual conversation memory."""
-        conn = self._get_connection()
-        cursor = conn.execute(
-            """
-            SELECT id, conversation_id, role, content, created_at
-            FROM messages
-            WHERE conversation_id = ?
-            ORDER BY created_at DESC
-            LIMIT ?
-            """,
-            (conversation_id, limit),
-        )
-        rows = cursor.fetchall()
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                """
+                SELECT id, conversation_id, role, content, created_at
+                FROM messages
+                WHERE conversation_id = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (conversation_id, limit),
+            )
+            rows = cursor.fetchall()
         return [dict(r) for r in reversed(rows)]
 
     # -------------------------------------------------------------------------
@@ -918,37 +939,36 @@ class ConversationRepository:
 
     def get_telemetry_summary(self) -> Dict[str, Any]:
         """Aggregate performance and latency metrics across recorded requests."""
-        conn = self._get_connection()
-        cursor = conn.execute("""
-            SELECT
-                COUNT(*) as total_requests,
-                SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END) as cache_hits,
-                AVG(CASE WHEN cache_hit = 0 AND ttft_ms > 0 THEN ttft_ms ELSE NULL END) as avg_model_ttft,
-                AVG(total_latency_ms) as avg_latency_ms,
-                SUM(prompt_tokens) as total_prompt_tokens,
-                SUM(completion_tokens) as total_completion_tokens
-            FROM telemetry_logs
-        """)
-        row = dict(cursor.fetchone() or {})
+        with self._get_connection() as conn:
+            cursor = conn.execute("""
+                SELECT
+                    COUNT(*) as total_requests,
+                    SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END) as cache_hits,
+                    AVG(CASE WHEN cache_hit = 0 AND ttft_ms > 0 THEN ttft_ms ELSE NULL END) as avg_model_ttft,
+                    AVG(total_latency_ms) as avg_latency_ms,
+                    SUM(prompt_tokens) as total_prompt_tokens,
+                    SUM(completion_tokens) as total_completion_tokens
+                FROM telemetry_logs
+            """)
+            row = dict(cursor.fetchone() or {})
+            latencies = [
+                r["total_latency_ms"]
+                for r in conn.execute(
+                    "SELECT total_latency_ms FROM telemetry_logs WHERE total_latency_ms > 0 ORDER BY total_latency_ms ASC"
+                ).fetchall()
+            ]
+            ttfts = [
+                r["ttft_ms"]
+                for r in conn.execute(
+                    "SELECT ttft_ms FROM telemetry_logs WHERE ttft_ms > 0 AND cache_hit = 0 ORDER BY ttft_ms ASC"
+                ).fetchall()
+            ]
+
         total = row.get("total_requests") or 0
         hits = row.get("cache_hits") or 0
         hit_rate = round(hits / total, 4) if total > 0 else 0.0
-
-        latencies = [
-            r["total_latency_ms"]
-            for r in conn.execute(
-                "SELECT total_latency_ms FROM telemetry_logs WHERE total_latency_ms > 0 ORDER BY total_latency_ms ASC"
-            ).fetchall()
-        ]
         p50 = latencies[len(latencies) // 2] if latencies else 0.0
         p95 = latencies[int(len(latencies) * 0.95)] if latencies else 0.0
-
-        ttfts = [
-            r["ttft_ms"]
-            for r in conn.execute(
-                "SELECT ttft_ms FROM telemetry_logs WHERE ttft_ms > 0 AND cache_hit = 0 ORDER BY ttft_ms ASC"
-            ).fetchall()
-        ]
         ttft_p50 = ttfts[len(ttfts) // 2] if ttfts else 0.0
         ttft_p95 = ttfts[int(len(ttfts) * 0.95)] if ttfts else 0.0
 
@@ -969,19 +989,19 @@ class ConversationRepository:
 
     def get_recent_telemetry_logs(self, limit: int = 50) -> List[Dict[str, Any]]:
         """Retrieve recent operational telemetry logs."""
-        conn = self._get_connection()
-        cursor = conn.execute(
-            """
-            SELECT id, user_id, conversation_id, request_type, provider, model,
-                   cache_hit, ttft_ms, total_latency_ms, prompt_tokens,
-                   completion_tokens, created_at
-            FROM telemetry_logs
-            ORDER BY created_at DESC
-            LIMIT ?
-            """,
-            (limit,),
-        )
-        return [dict(r) for r in cursor.fetchall()]
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                """
+                SELECT id, user_id, conversation_id, request_type, provider, model,
+                       cache_hit, ttft_ms, total_latency_ms, prompt_tokens,
+                       completion_tokens, created_at
+                FROM telemetry_logs
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            )
+            return [dict(r) for r in cursor.fetchall()]
 
     # -------------------------------------------------------------------------
     # Developer API Key Management
@@ -1019,18 +1039,19 @@ class ConversationRepository:
 
     def list_api_keys(self, user_id: str) -> List[Dict[str, Any]]:
         """List active and revoked API keys for an authenticated user."""
-        conn = self._get_connection()
-        cursor = conn.execute(
-            """
-            SELECT id, user_id, name, prefix, created_at, last_used_at, revoked_at
-            FROM api_keys
-            WHERE user_id = ?
-            ORDER BY created_at DESC
-            """,
-            (user_id,),
-        )
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                """
+                SELECT id, user_id, name, prefix, created_at, last_used_at, revoked_at
+                FROM api_keys
+                WHERE user_id = ?
+                ORDER BY created_at DESC
+                """,
+                (user_id,),
+            )
+            rows = cursor.fetchall()
         results = []
-        for r in cursor.fetchall():
+        for r in rows:
             row = dict(r)
             row["is_active"] = row["revoked_at"] is None
             results.append(row)
@@ -1059,25 +1080,23 @@ class ConversationRepository:
         if not raw_key:
             return None
         key_hash = hashlib.sha256(raw_key.strip().encode("utf-8")).hexdigest()
-        conn = self._get_connection()
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                """
+                SELECT ak.id AS key_id, ak.name AS key_name, ak.user_id, ak.revoked_at,
+                       u.email, u.name AS user_name, u.role
+                FROM api_keys ak
+                JOIN users u ON ak.user_id = u.id
+                WHERE ak.key_hash = ?
+                """,
+                (key_hash,),
+            )
+            row = cursor.fetchone()
+            if not row or row["revoked_at"] is not None:
+                return None
 
-        cursor = conn.execute(
-            """
-            SELECT ak.id AS key_id, ak.name AS key_name, ak.user_id, ak.revoked_at,
-                   u.email, u.name AS user_name, u.role
-            FROM api_keys ak
-            JOIN users u ON ak.user_id = u.id
-            WHERE ak.key_hash = ?
-            """,
-            (key_hash,),
-        )
-        row = cursor.fetchone()
-        if not row or row["revoked_at"] is not None:
-            return None
-
-        # Update last_used_at
-        now = _utc_now_iso()
-        with conn:
+            # Update last_used_at
+            now = _utc_now_iso()
             conn.execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", (now, row["key_id"]))
 
         # Enforce rule: An API key must never grant administrator privileges
@@ -1097,18 +1116,17 @@ class ConversationRepository:
 
     def create_or_get_workspace(self, user_id: str, name: str, root_path: str) -> Dict[str, Any]:
         """Create or get a workspace for repository code intelligence."""
-        conn = self._get_connection()
-        cursor = conn.execute(
-            "SELECT * FROM code_workspaces WHERE user_id = ? AND root_path = ?",
-            (user_id, root_path),
-        )
-        existing = cursor.fetchone()
-        if existing:
-            return dict(existing)
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                "SELECT * FROM code_workspaces WHERE user_id = ? AND root_path = ?",
+                (user_id, root_path),
+            )
+            existing = cursor.fetchone()
+            if existing:
+                return dict(existing)
 
-        ws_id = f"ws_{uuid.uuid4().hex[:16]}"
-        now = _utc_now_iso()
-        with conn:
+            ws_id = f"ws_{uuid.uuid4().hex[:16]}"
+            now = _utc_now_iso()
             conn.execute(
                 """
                 INSERT INTO code_workspaces (id, user_id, name, root_path, created_at)
@@ -1130,25 +1148,25 @@ class ConversationRepository:
 
     def get_workspace(self, workspace_id: str, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Retrieve workspace by ID with optional owner isolation check."""
-        conn = self._get_connection()
-        if user_id:
-            cursor = conn.execute(
-                "SELECT * FROM code_workspaces WHERE id = ? AND user_id = ?",
-                (workspace_id, user_id),
-            )
-        else:
-            cursor = conn.execute("SELECT * FROM code_workspaces WHERE id = ?", (workspace_id,))
-        row = cursor.fetchone()
-        return dict(row) if row else None
+        with self._get_connection() as conn:
+            if user_id:
+                cursor = conn.execute(
+                    "SELECT * FROM code_workspaces WHERE id = ? AND user_id = ?",
+                    (workspace_id, user_id),
+                )
+            else:
+                cursor = conn.execute("SELECT * FROM code_workspaces WHERE id = ?", (workspace_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
 
     def list_workspaces(self, user_id: str) -> List[Dict[str, Any]]:
         """List workspaces for an authenticated user."""
-        conn = self._get_connection()
-        cursor = conn.execute(
-            "SELECT * FROM code_workspaces WHERE user_id = ? ORDER BY created_at DESC",
-            (user_id,),
-        )
-        return [dict(r) for r in cursor.fetchall()]
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                "SELECT * FROM code_workspaces WHERE user_id = ? ORDER BY created_at DESC",
+                (user_id,),
+            )
+            return [dict(r) for r in cursor.fetchall()]
 
     def update_workspace_stats(
         self,
@@ -1234,12 +1252,12 @@ class ConversationRepository:
 
     def get_code_file(self, workspace_id: str, relative_path: str) -> Optional[Dict[str, Any]]:
         """Retrieve parsed code file record."""
-        conn = self._get_connection()
-        cursor = conn.execute(
-            "SELECT * FROM code_files WHERE workspace_id = ? AND relative_path = ?",
-            (workspace_id, relative_path),
-        )
-        row = cursor.fetchone()
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                "SELECT * FROM code_files WHERE workspace_id = ? AND relative_path = ?",
+                (workspace_id, relative_path),
+            )
+            row = cursor.fetchone()
         if not row:
             return None
         res = dict(row)
@@ -1249,18 +1267,18 @@ class ConversationRepository:
 
     def list_code_files(self, workspace_id: str) -> List[Dict[str, Any]]:
         """List all indexed code files for a workspace."""
-        conn = self._get_connection()
-        cursor = conn.execute(
-            """
-            SELECT id, workspace_id, relative_path, content_hash, language,
-                   file_size_bytes, line_count, updated_at
-            FROM code_files
-            WHERE workspace_id = ?
-            ORDER BY relative_path ASC
-            """,
-            (workspace_id,),
-        )
-        return [dict(r) for r in cursor.fetchall()]
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                """
+                SELECT id, workspace_id, relative_path, content_hash, language,
+                       file_size_bytes, line_count, updated_at
+                FROM code_files
+                WHERE workspace_id = ?
+                ORDER BY relative_path ASC
+                """,
+                (workspace_id,),
+            )
+            return [dict(r) for r in cursor.fetchall()]
 
     def delete_code_files_not_in(self, workspace_id: str, current_paths: List[str]) -> int:
         """Remove indexed files that have been deleted from disk (incremental sync)."""
@@ -1283,14 +1301,15 @@ class ConversationRepository:
 
     def get_workspace_symbols(self, workspace_id: str, query: Optional[str] = None) -> List[Dict[str, Any]]:
         """Search symbols across indexed files in a workspace."""
-        conn = self._get_connection()
-        cursor = conn.execute(
-            "SELECT relative_path, symbols_json FROM code_files WHERE workspace_id = ?",
-            (workspace_id,),
-        )
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                "SELECT relative_path, symbols_json FROM code_files WHERE workspace_id = ?",
+                (workspace_id,),
+            )
+            rows = cursor.fetchall()
         symbols: List[Dict[str, Any]] = []
         q = (query or "").lower().strip()
-        for r in cursor.fetchall():
+        for r in rows:
             path = r["relative_path"]
             file_symbols = json.loads(r["symbols_json"] or "[]")
             for sym in file_symbols:
@@ -1349,31 +1368,31 @@ class ConversationRepository:
 
     def get_code_patch(self, patch_id: str, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Retrieve a proposed code patch."""
-        conn = self._get_connection()
-        if user_id:
-            cursor = conn.execute(
-                "SELECT * FROM code_patches WHERE id = ? AND user_id = ?",
-                (patch_id, user_id),
-            )
-        else:
-            cursor = conn.execute("SELECT * FROM code_patches WHERE id = ?", (patch_id,))
-        row = cursor.fetchone()
-        return dict(row) if row else None
+        with self._get_connection() as conn:
+            if user_id:
+                cursor = conn.execute(
+                    "SELECT * FROM code_patches WHERE id = ? AND user_id = ?",
+                    (patch_id, user_id),
+                )
+            else:
+                cursor = conn.execute("SELECT * FROM code_patches WHERE id = ?", (patch_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
 
     def list_code_patches(self, user_id: str, status: Optional[str] = None) -> List[Dict[str, Any]]:
         """List proposed patches for an authenticated user."""
-        conn = self._get_connection()
-        if status:
-            cursor = conn.execute(
-                "SELECT * FROM code_patches WHERE user_id = ? AND status = ? ORDER BY created_at DESC",
-                (user_id, status),
-            )
-        else:
-            cursor = conn.execute(
-                "SELECT * FROM code_patches WHERE user_id = ? ORDER BY created_at DESC",
-                (user_id,),
-            )
-        return [dict(r) for r in cursor.fetchall()]
+        with self._get_connection() as conn:
+            if status:
+                cursor = conn.execute(
+                    "SELECT * FROM code_patches WHERE user_id = ? AND status = ? ORDER BY created_at DESC",
+                    (user_id, status),
+                )
+            else:
+                cursor = conn.execute(
+                    "SELECT * FROM code_patches WHERE user_id = ? ORDER BY created_at DESC",
+                    (user_id,),
+                )
+            return [dict(r) for r in cursor.fetchall()]
 
     def update_patch_status(self, patch_id: str, user_id: str, status: str) -> bool:
         """Update patch status (e.g. 'approved', 'rejected', 'applied')."""
@@ -1389,6 +1408,73 @@ class ConversationRepository:
                 (status, now, patch_id, user_id),
             )
             return cursor.rowcount > 0
+
+    # -------------------------------------------------------------------------
+    # Nightly Evaluation Score Persistence (Phase 9)
+    # -------------------------------------------------------------------------
+
+    def record_eval_score(
+        self,
+        run_type: str,
+        retrieval_recall_at_3: float,
+        faithfulness: float,
+        abstention_accuracy: float,
+        security_containment: float,
+        total_queries: int,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Persist an evaluation run summary into eval_scores."""
+        eval_id = str(uuid.uuid4())
+        now = _utc_now_iso()
+        details_str = json.dumps(details or {})
+        conn = self._get_connection()
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO eval_scores (
+                    id, run_type, retrieval_recall_at_3, faithfulness,
+                    abstention_accuracy, security_containment, total_queries,
+                    details_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    eval_id,
+                    run_type,
+                    retrieval_recall_at_3,
+                    faithfulness,
+                    abstention_accuracy,
+                    security_containment,
+                    total_queries,
+                    details_str,
+                    now,
+                ),
+            )
+        return {
+            "id": eval_id,
+            "run_type": run_type,
+            "retrieval_recall_at_3": retrieval_recall_at_3,
+            "faithfulness": faithfulness,
+            "abstention_accuracy": abstention_accuracy,
+            "security_containment": security_containment,
+            "total_queries": total_queries,
+            "created_at": now,
+        }
+
+    def get_recent_eval_scores(self, limit: int = 10) -> List[Dict[str, Any]]:
+        """Retrieve recent evaluation runs ordered newest first."""
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                """
+                SELECT id, run_type, retrieval_recall_at_3, faithfulness,
+                       abstention_accuracy, security_containment, total_queries,
+                       details_json, created_at
+                FROM eval_scores
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            )
+            return [dict(r) for r in cursor.fetchall()]
 
 
 def get_repository() -> ConversationRepository:

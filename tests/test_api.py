@@ -26,7 +26,7 @@ def test_api_health(client: TestClient):
 def test_api_serves_frontend(client: TestClient):
     resp = client.get("/")
     assert resp.status_code == 200
-    assert "NexusAI" in resp.text
+    assert "Foxy" in resp.text or 'id="root"' in resp.text
 
 
 def test_api_config(client: TestClient):
@@ -167,6 +167,19 @@ def test_api_documents_list_details_and_delete(client: TestClient):
     assert del_resp.json()["status"] == "deleted"
 
 
+def test_api_view_document_inline(client: TestClient):
+    content = b"Mock document content for in-app preview window without re-downloading."
+    files = {"file": ("preview_sample.txt", io.BytesIO(content), "text/plain")}
+    up_resp = client.post("/api/documents/upload", files=files)
+    assert up_resp.status_code == 200
+    doc_id = up_resp.json()["document_id"]
+
+    view_resp = client.get(f"/api/documents/{doc_id}/view")
+    assert view_resp.status_code == 200
+    assert view_resp.content == content
+    assert "inline" in view_resp.headers.get("content-disposition", "")
+
+
 def test_api_retrieval_explore(client: TestClient):
     resp = client.get("/api/retrieval/explore?query=NexusAI&top_k=3&mode=hybrid")
     assert resp.status_code == 200
@@ -185,31 +198,35 @@ def test_api_benchmark_report(client: TestClient):
 
 
 def test_api_conversations_lifecycle(client: TestClient):
+    reg = client.post("/api/auth/register", json={"email": "lifecycle@example.com", "password": "Password123!", "name": "Lifecycle"})
+    token = reg.json().get("token") or client.post("/api/auth/login", json={"email": "lifecycle@example.com", "password": "Password123!"}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
     # Create conversation
-    create_resp = client.post("/api/conversations", json={"title": "Test Chat Conversation"})
+    create_resp = client.post("/api/conversations", json={"title": "Test Chat Conversation"}, headers=headers)
     assert create_resp.status_code == 200
     conv = create_resp.json()
     conv_id = conv["id"]
     assert conv["title"] == "Test Chat Conversation"
 
     # List conversations
-    list_resp = client.get("/api/conversations")
+    list_resp = client.get("/api/conversations", headers=headers)
     assert list_resp.status_code == 200
     convs = list_resp.json()
     assert any(c["id"] == conv_id for c in convs)
 
     # Get conversation details
-    get_resp = client.get(f"/api/conversations/{conv_id}")
+    get_resp = client.get(f"/api/conversations/{conv_id}", headers=headers)
     assert get_resp.status_code == 200
     assert get_resp.json()["id"] == conv_id
 
     # Rename conversation
-    patch_resp = client.patch(f"/api/conversations/{conv_id}", json={"title": "Updated Title"})
+    patch_resp = client.patch(f"/api/conversations/{conv_id}", json={"title": "Updated Title"}, headers=headers)
     assert patch_resp.status_code == 200
     assert patch_resp.json()["title"] == "Updated Title"
 
     # Delete conversation
-    del_resp = client.delete(f"/api/conversations/{conv_id}")
+    del_resp = client.delete(f"/api/conversations/{conv_id}", headers=headers)
     assert del_resp.status_code == 200
     assert del_resp.json()["status"] == "deleted"
 
@@ -264,7 +281,11 @@ def test_api_admin_authorization(client: TestClient):
 
 
 def test_welcome_screen_suggestions_pipeline(client: TestClient):
-    """Verify that all four starter suggestions stream through the genuine chat pipeline and persist."""
+    """Verify that all four starter suggestions stream through the genuine chat pipeline and persist for authenticated users."""
+    reg = client.post("/api/auth/register", json={"email": "sugpipe@example.com", "password": "Password123!", "name": "SugPipe"})
+    token = reg.json().get("token") or client.post("/api/auth/login", json={"email": "sugpipe@example.com", "password": "Password123!"}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
     suggestions = [
         "Explain the difference between SQL and NoSQL databases.",
         "Calculate sqrt(256) * 5 + 40 and show the steps.",
@@ -280,7 +301,7 @@ def test_welcome_screen_suggestions_pipeline(client: TestClient):
             "preferred_provider": "mock",
             "verify_grounding": False,
         }
-        resp = client.post("/api/chat/stream", json=payload)
+        resp = client.post("/api/chat/stream", json=payload, headers=headers)
         assert resp.status_code == 200
         assert "text/event-stream" in resp.headers["content-type"]
         text = resp.text
@@ -289,7 +310,7 @@ def test_welcome_screen_suggestions_pipeline(client: TestClient):
         assert '"event": "done"' in text
 
         # Verify conversation and messages are persisted in DB
-        conv_resp = client.get(f"/api/conversations/{conv_id}")
+        conv_resp = client.get(f"/api/conversations/{conv_id}", headers=headers)
         assert conv_resp.status_code == 200
         conv_data = conv_resp.json()
         assert len(conv_data["messages"]) == 2
@@ -297,3 +318,38 @@ def test_welcome_screen_suggestions_pipeline(client: TestClient):
         assert conv_data["messages"][0]["content"] == prompt
         assert conv_data["messages"][1]["role"] == "assistant"
         assert len(conv_data["messages"][1]["content"]) > 10
+
+
+def test_prometheus_metrics_exposes_queue_depth(client: TestClient):
+    resp = client.get("/metrics")
+    assert resp.status_code == 200
+    assert "text/plain" in resp.headers.get("content-type", "")
+    assert "nexusai_ingestion_queue_depth" in resp.text
+
+
+def test_audio_transcribe_endpoint(client: TestClient, monkeypatch):
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 1600)
+    buf.seek(0)
+
+    from nexusai.ingestion.loaders import AudioLoader
+
+    monkeypatch.setattr(
+        AudioLoader,
+        "transcribe_audio_bytes",
+        classmethod(lambda cls, audio_bytes, mime_type="audio/wav", suffix=".wav": ("Hello from voice test", "whisper_local")),
+    )
+    resp = client.post(
+        "/api/audio/transcribe",
+        files={"file": ("voice_note.wav", buf, "audio/wav")},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["text"] == "Hello from voice test"
+    assert data["engine"] == "whisper_local"

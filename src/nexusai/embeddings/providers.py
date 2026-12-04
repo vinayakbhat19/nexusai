@@ -6,6 +6,8 @@ import hashlib
 import logging
 import math
 import re
+import threading
+from collections import OrderedDict
 from typing import List, Optional
 
 from nexusai.config import get_settings
@@ -77,13 +79,18 @@ class LocalEmbeddings(BaseEmbeddings):
     def dimension(self) -> int:
         return self._dimension
 
-    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+    def embed_documents(self, texts: List[str], batch_size: int = 8) -> List[List[float]]:
         if not texts:
             return []
         if self._model is not None:
             try:
-                embeddings_gen = self._model.embed(texts)
-                return [embedding.tolist() for embedding in embeddings_gen]
+                all_vectors: List[List[float]] = []
+                step = max(1, batch_size)
+                for i in range(0, len(texts), step):
+                    batch = texts[i : i + step]
+                    embeddings_gen = self._model.embed(batch, batch_size=step)
+                    all_vectors.extend(embedding.tolist() for embedding in embeddings_gen)
+                return all_vectors
             except Exception as e:
                 logger.warning(f"FastEmbed inference failed ({e}), using fallback embedder.")
         return self._fallback.embed_documents(texts)
@@ -139,17 +146,57 @@ class OpenAIEmbeddings(BaseEmbeddings):
         return self.embed_documents([text])[0]
 
 
-def get_embedding_provider(provider: Optional[str] = None) -> BaseEmbeddings:
+class CachedEmbeddings(BaseEmbeddings):
+    """Thread-safe LRU query embedding cache decorator to cut retrieval TTFT."""
+
+    def __init__(self, inner: BaseEmbeddings, max_size: int = 1024) -> None:
+        self._inner = inner
+        self._max_size = max(1, max_size)
+        self._cache: OrderedDict[str, List[float]] = OrderedDict()
+        self._lock = threading.Lock()
+        self.hits = 0
+        self.misses = 0
+
+    @property
+    def dimension(self) -> int:
+        return self._inner.dimension
+
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        return self._inner.embed_documents(texts)
+
+    def embed_query(self, text: str) -> List[float]:
+        normalized = " ".join(text.strip().split())
+        key = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                self._cache.move_to_end(key)
+                self.hits += 1
+                return list(cached)
+            self.misses += 1
+
+        vector = self._inner.embed_query(text)
+        with self._lock:
+            self._cache[key] = list(vector)
+            self._cache.move_to_end(key)
+            if len(self._cache) > self._max_size:
+                self._cache.popitem(last=False)
+        return vector
+
+
+def get_embedding_provider(provider: Optional[str] = None, enable_cache: bool = True) -> BaseEmbeddings:
     """Factory creating the configured embedding model provider."""
     settings = get_settings()
     selected = (provider or settings.embedding_provider).lower()
 
-    if selected == "openai":
-        return OpenAIEmbeddings()
-    elif selected == "mock":
+    if selected == "mock":
         return MockEmbeddings(dimension=settings.embedding_dimension)
+
+    if selected == "openai":
+        base: BaseEmbeddings = OpenAIEmbeddings()
     else:
-        return LocalEmbeddings(
+        base = LocalEmbeddings(
             model_name=settings.local_embedding_model,
             dimension=settings.embedding_dimension,
         )
+    return CachedEmbeddings(base) if enable_cache else base

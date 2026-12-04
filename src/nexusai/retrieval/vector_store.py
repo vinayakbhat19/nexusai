@@ -46,12 +46,27 @@ class QdrantVectorStore:
         storage_path: Optional[str | Path] = None,
         in_memory: bool = False,
         embeddings: Optional[BaseEmbeddings] = None,
+        url: Optional[str] = None,
+        api_key: Optional[str] = None,
     ) -> None:
         self.settings = get_settings()
         self.collection_name = collection_name or self.settings.collection_name
         self.embeddings = embeddings or get_embedding_provider()
+        self._remote_url: Optional[str] = None
+        self._remote_api_key: Optional[str] = None
 
-        if in_memory or self.settings.vector_store_backend == "in_memory":
+        if in_memory:
+            self.client = QdrantClient(":memory:")
+        elif url or self.settings.qdrant_url:
+            target_url = url or self.settings.qdrant_url
+            target_key = api_key or self.settings.qdrant_api_key
+            self._remote_url = target_url
+            self._remote_api_key = target_key
+            cache_key = f"remote:{target_url}"
+            if cache_key not in _CLIENT_CACHE:
+                _CLIENT_CACHE[cache_key] = QdrantClient(url=target_url, api_key=target_key)
+            self.client = _CLIENT_CACHE[cache_key]
+        elif self.settings.vector_store_backend == "in_memory":
             self.client = QdrantClient(":memory:")
         else:
             path_str = str(Path(storage_path or self.settings.vector_store_path).resolve())
@@ -86,39 +101,38 @@ class QdrantVectorStore:
         seed = f"{chunk.document_id}:{chunk.chunk_index}"
         return str(uuid.uuid5(NAMESPACE_NEXUS, seed))
 
-    def add_chunks(self, chunks: List[Chunk], batch_size: int = 32) -> int:
-        """Embed and upsert chunks into the collection idempotently."""
+    def add_chunks(self, chunks: List[Chunk], batch_size: int = 16) -> int:
+        """Embed and upsert chunks into the collection idempotently in bounded memory batches."""
         if not chunks:
             return 0
 
-        # Identify chunks requiring embedding computation
-        unembedded_indices = [i for i, c in enumerate(chunks) if not c.embedding]
-        if unembedded_indices:
-            unembedded_texts = [chunks[i].content for i in unembedded_indices]
-            computed_vectors = self.embeddings.embed_documents(unembedded_texts)
-            for idx, vec in zip(unembedded_indices, computed_vectors):
-                chunks[idx].embedding = vec
-
-        points: List[PointStruct] = []
-        for c in chunks:
-            point_id = self._deterministic_point_id(c)
-            payload = {
-                "chunk_id": c.id,
-                "document_id": c.document_id,
-                "parent_doc_id": c.metadata.get("parent_doc_id", c.document_id),
-                "content": c.content,
-                "chunk_index": c.chunk_index,
-                "total_chunks": c.total_chunks,
-                "metadata": c.metadata,
-            }
-            points.append(PointStruct(id=point_id, vector=c.embedding, payload=payload))
-
-        # Batch upsert to Qdrant
         total_upserted = 0
-        for i in range(0, len(points), batch_size):
-            batch = points[i : i + batch_size]
-            self.client.upsert(collection_name=self.collection_name, points=batch)
-            total_upserted += len(batch)
+        step = max(1, batch_size)
+        for start in range(0, len(chunks), step):
+            chunk_batch = chunks[start : start + step]
+            unembedded_indices = [i for i, c in enumerate(chunk_batch) if not c.embedding]
+            if unembedded_indices:
+                unembedded_texts = [chunk_batch[i].content for i in unembedded_indices]
+                computed_vectors = self.embeddings.embed_documents(unembedded_texts)
+                for idx, vec in zip(unembedded_indices, computed_vectors):
+                    chunk_batch[idx].embedding = vec
+
+            points: List[PointStruct] = []
+            for c in chunk_batch:
+                point_id = self._deterministic_point_id(c)
+                payload = {
+                    "chunk_id": c.id,
+                    "document_id": c.document_id,
+                    "parent_doc_id": c.metadata.get("parent_doc_id", c.document_id),
+                    "content": c.content,
+                    "chunk_index": c.chunk_index,
+                    "total_chunks": c.total_chunks,
+                    "metadata": c.metadata,
+                }
+                points.append(PointStruct(id=point_id, vector=c.embedding, payload=payload))
+
+            self.client.upsert(collection_name=self.collection_name, points=points)
+            total_upserted += len(points)
 
         logger.debug(f"Upserted {total_upserted} chunks into collection '{self.collection_name}'")
         return total_upserted
@@ -148,20 +162,58 @@ class QdrantVectorStore:
 
         qdrant_filter = Filter(must=must_conditions) if must_conditions else None
 
-        res = self.client.query_points(
-            collection_name=self.collection_name,
-            query=query_vector,
-            limit=top_k,
-            query_filter=qdrant_filter,
-            score_threshold=min_score if min_score > 0.0 else None,
-        )
+        try:
+            res = self.client.query_points(
+                collection_name=self.collection_name,
+                query=query_vector,
+                limit=top_k,
+                query_filter=qdrant_filter,
+                score_threshold=min_score if min_score > 0.0 else None,
+            )
+            raw_points = res.points
+        except Exception as exc:
+            from qdrant_client.http.exceptions import UnexpectedResponse
+
+            remote_base = self._remote_url or self.settings.qdrant_url
+            if isinstance(exc, UnexpectedResponse) and exc.status_code == 404 and remote_base:
+                import httpx
+
+                body: Dict[str, Any] = {
+                    "vector": query_vector,
+                    "limit": top_k,
+                    "with_payload": True,
+                }
+                if qdrant_filter is not None:
+                    body["filter"] = qdrant_filter.model_dump(exclude_none=True)
+                if min_score > 0.0:
+                    body["score_threshold"] = min_score
+                headers = {}
+                if self._remote_api_key or self.settings.qdrant_api_key:
+                    headers["api-key"] = self._remote_api_key or self.settings.qdrant_api_key
+                resp = httpx.post(
+                    f"{remote_base.rstrip('/')}/collections/{self.collection_name}/points/search",
+                    json=body,
+                    headers=headers,
+                    timeout=15.0,
+                )
+                resp.raise_for_status()
+                raw_points = resp.json().get("result", [])
+            else:
+                raise
 
         results: List[SearchResult] = []
-        for pt in res.points:
-            score = float(pt.score) if pt.score is not None else 0.0
-            payload = pt.payload or {}
+        for pt in raw_points:
+            if isinstance(pt, dict):
+                pt_score = pt.get("score")
+                payload = pt.get("payload") or {}
+                pt_id = pt.get("id")
+            else:
+                pt_score = pt.score
+                payload = pt.payload or {}
+                pt_id = pt.id
+            score = float(pt_score) if pt_score is not None else 0.0
             chunk = Chunk(
-                id=payload.get("chunk_id", str(pt.id)),
+                id=payload.get("chunk_id", str(pt_id)),
                 document_id=payload.get("document_id", ""),
                 content=payload.get("content", ""),
                 chunk_index=payload.get("chunk_index", 0),

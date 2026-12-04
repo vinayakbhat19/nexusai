@@ -9,12 +9,26 @@ import time
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
-from typing import Any, Callable, ClassVar, Dict, Iterator, List, Optional, Tuple
+from typing import Any, AsyncIterator, Callable, ClassVar, Dict, List, Optional, Tuple
+
+import httpx
 
 from nexusai.config import get_settings
 from nexusai.schemas import ChatMessage, MessageRole, ModelProvider, ModelResponse
 
 logger = logging.getLogger(__name__)
+
+_HTTPX_ASYNC_CLIENT: Optional[httpx.AsyncClient] = None
+
+
+def get_async_http_client() -> httpx.AsyncClient:
+    """Return shared, pooled httpx.AsyncClient singleton."""
+    global _HTTPX_ASYNC_CLIENT
+    if _HTTPX_ASYNC_CLIENT is None or _HTTPX_ASYNC_CLIENT.is_closed:
+        limits = httpx.Limits(max_keepalive_connections=100, max_connections=500)
+        timeout = httpx.Timeout(timeout=float(get_settings().tool_timeout_seconds))
+        _HTTPX_ASYNC_CLIENT = httpx.AsyncClient(limits=limits, timeout=timeout)
+    return _HTTPX_ASYNC_CLIENT
 
 
 class ProviderError(Exception):
@@ -46,8 +60,10 @@ class BaseLLM(ABC):
         """Perform conversational chat completion."""
         pass
 
-    def stream_chat(self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any) -> Iterator[str]:
-        """Stream conversational tokens incrementally."""
+    async def stream_chat(
+        self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any
+    ) -> AsyncIterator[str]:
+        """Stream conversational tokens incrementally as an async iterator."""
         resp = self.chat(messages, model=model, **kwargs)
         yield resp.content
 
@@ -221,7 +237,9 @@ class MockLLM(BaseLLM):
             latency_ms=round(latency_ms, 2),
         )
 
-    def stream_chat(self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any) -> Iterator[str]:
+    async def stream_chat(
+        self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any
+    ) -> AsyncIterator[str]:
         resp = self.chat(messages, model=model, **kwargs)
         words = resp.content.split(" ")
         for i, w in enumerate(words):
@@ -309,6 +327,7 @@ class OllamaProvider(BaseLLM):
             "stream": False,
             "options": {
                 "temperature": kwargs.get("temperature", 0.7),
+                "num_ctx": kwargs.get("num_ctx", get_settings().context_token_budget),
             },
         }
 
@@ -338,7 +357,9 @@ class OllamaProvider(BaseLLM):
         except Exception as e:
             raise ProviderError(f"Ollama execution error: {str(e)}", self.provider) from e
 
-    def stream_chat(self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any) -> Iterator[str]:
+    async def stream_chat(
+        self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any
+    ) -> AsyncIterator[str]:
         target_model = self._resolve_model(model or self.default_model)
         endpoint = f"{self.base_url}/api/chat"
 
@@ -348,18 +369,24 @@ class OllamaProvider(BaseLLM):
             "stream": True,
             "options": {
                 "temperature": kwargs.get("temperature", 0.7),
+                "num_ctx": kwargs.get("num_ctx", get_settings().context_token_budget),
             },
         }
 
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(endpoint, data=data, headers={"Content-Type": "application/json"})
-
+        client = get_async_http_client()
         try:
-            with urllib.request.urlopen(req, timeout=get_settings().tool_timeout_seconds) as resp:
-                for line in resp:
+            async with client.stream("POST", endpoint, json=payload) as resp:
+                if resp.status_code != 200:
+                    err_body = await resp.aread()
+                    raise ProviderError(
+                        f"Ollama returned HTTP {resp.status_code}: {err_body.decode('utf-8', errors='replace')}",
+                        self.provider,
+                        status_code=resp.status_code,
+                    )
+                async for line in resp.aiter_lines():
                     if not line:
                         continue
-                    line_str = line.decode("utf-8").strip()
+                    line_str = line.strip()
                     if not line_str:
                         continue
                     try:
@@ -369,8 +396,8 @@ class OllamaProvider(BaseLLM):
                             yield token
                     except json.JSONDecodeError:
                         continue
-        except urllib.error.URLError as e:
-            raise ProviderError(f"Connection to Ollama failed at {self.base_url}: {e.reason}", self.provider) from e
+        except httpx.RequestError as e:
+            raise ProviderError(f"Connection to Ollama failed at {self.base_url}: {e}", self.provider) from e
         except Exception as e:
             raise ProviderError(f"Ollama execution error: {str(e)}", self.provider) from e
 
@@ -441,6 +468,53 @@ class GeminiProvider(BaseLLM):
         except Exception as e:
             raise ProviderError(f"Gemini execution error: {str(e)}", self.provider) from e
 
+    async def stream_chat(
+        self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any
+    ) -> AsyncIterator[str]:
+        if not self.api_key:
+            raise ProviderError("Gemini API key is not configured.", self.provider)
+
+        target_model = model or self.default_model
+        endpoint = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:streamGenerateContent?alt=sse&key={self.api_key}"
+        )
+
+        contents = []
+        for m in messages:
+            role = "user" if m.role in (MessageRole.USER, MessageRole.SYSTEM) else "model"
+            contents.append({"role": role, "parts": [{"text": m.content}]})
+
+        payload = {"contents": contents}
+        client = get_async_http_client()
+        try:
+            async with client.stream("POST", endpoint, json=payload) as resp:
+                if resp.status_code != 200:
+                    err_body = await resp.aread()
+                    raise ProviderError(
+                        f"HTTP {resp.status_code}: {err_body.decode('utf-8', errors='replace')}",
+                        self.provider,
+                        status_code=resp.status_code,
+                    )
+                async for line in resp.aiter_lines():
+                    if not line or not line.startswith("data: "):
+                        continue
+                    event_data = line[6:].strip()
+                    try:
+                        chunk = json.loads(event_data)
+                        candidates = chunk.get("candidates", [])
+                        if candidates:
+                            parts = candidates[0].get("content", {}).get("parts", [])
+                            for p in parts:
+                                text = p.get("text", "")
+                                if text:
+                                    yield text
+                    except json.JSONDecodeError:
+                        continue
+        except httpx.RequestError as e:
+            raise ProviderError(f"Gemini connection error: {str(e)}", self.provider) from e
+        except Exception as e:
+            raise ProviderError(f"Gemini execution error: {str(e)}", self.provider) from e
+
 
 class OpenAIProvider(BaseLLM):
     """OpenAI cloud model provider."""
@@ -502,6 +576,52 @@ class OpenAIProvider(BaseLLM):
         except urllib.error.HTTPError as e:
             error_body = e.read().decode("utf-8", errors="replace")
             raise ProviderError(f"HTTP {e.code}: {error_body}", self.provider, status_code=e.code) from e
+        except Exception as e:
+            raise ProviderError(f"OpenAI execution error: {str(e)}", self.provider) from e
+
+    async def stream_chat(
+        self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any
+    ) -> AsyncIterator[str]:
+        if not self.api_key:
+            raise ProviderError("OpenAI API key is not configured.", self.provider)
+
+        target_model = model or self.default_model
+        endpoint = "https://api.openai.com/v1/chat/completions"
+
+        payload = {
+            "model": target_model,
+            "messages": [{"role": m.role.value, "content": m.content} for m in messages],
+            "stream": True,
+            "temperature": kwargs.get("temperature", 0.7),
+        }
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+
+        client = get_async_http_client()
+        try:
+            async with client.stream("POST", endpoint, json=payload, headers=headers) as resp:
+                if resp.status_code != 200:
+                    err_body = await resp.aread()
+                    raise ProviderError(
+                        f"HTTP {resp.status_code}: {err_body.decode('utf-8', errors='replace')}",
+                        self.provider,
+                        status_code=resp.status_code,
+                    )
+                async for line in resp.aiter_lines():
+                    if not line or not line.startswith("data: "):
+                        continue
+                    event_data = line[6:].strip()
+                    if event_data == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(event_data)
+                        delta = chunk.get("choices", [{}])[0].get("delta", {})
+                        token = delta.get("content", "")
+                        if token:
+                            yield token
+                    except json.JSONDecodeError:
+                        continue
+        except httpx.RequestError as e:
+            raise ProviderError(f"OpenAI connection error: {str(e)}", self.provider) from e
         except Exception as e:
             raise ProviderError(f"OpenAI execution error: {str(e)}", self.provider) from e
 
@@ -577,7 +697,9 @@ class OpenRouterProvider(BaseLLM):
         except Exception as e:
             raise ProviderError(f"OpenRouter execution error: {str(e)}", self.provider) from e
 
-    def stream_chat(self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any) -> Iterator[str]:
+    async def stream_chat(
+        self, messages: List[ChatMessage], model: Optional[str] = None, **kwargs: Any
+    ) -> AsyncIterator[str]:
         if not self.api_key:
             raise ProviderError("OpenRouter API key is not configured.", self.provider)
 
@@ -591,24 +713,26 @@ class OpenRouterProvider(BaseLLM):
             "temperature": kwargs.get("temperature", 0.7),
         }
 
-        data = json.dumps(payload).encode("utf-8")
         headers = {
-            "Content-Type": "application/json",
             "Authorization": f"Bearer {self.api_key}",
             "HTTP-Referer": "https://nexusai.local",
             "X-Title": "NexusAI",
         }
-        req = urllib.request.Request(endpoint, data=data, headers=headers)
 
+        client = get_async_http_client()
         try:
-            with urllib.request.urlopen(req, timeout=get_settings().tool_timeout_seconds) as resp:
-                for line in resp:
-                    if not line:
+            async with client.stream("POST", endpoint, json=payload, headers=headers) as resp:
+                if resp.status_code != 200:
+                    err_body = await resp.aread()
+                    raise ProviderError(
+                        f"HTTP {resp.status_code}: {err_body.decode('utf-8', errors='replace')}",
+                        self.provider,
+                        status_code=resp.status_code,
+                    )
+                async for line in resp.aiter_lines():
+                    if not line or not line.startswith("data: "):
                         continue
-                    line_str = line.decode("utf-8").strip()
-                    if not line_str or not line_str.startswith("data: "):
-                        continue
-                    event_data = line_str[6:].strip()
+                    event_data = line[6:].strip()
                     if event_data == "[DONE]":
                         break
                     try:
@@ -619,6 +743,8 @@ class OpenRouterProvider(BaseLLM):
                             yield token
                     except json.JSONDecodeError:
                         continue
+        except httpx.RequestError as e:
+            raise ProviderError(f"OpenRouter connection error: {str(e)}", self.provider) from e
         except Exception as e:
             raise ProviderError(f"OpenRouter stream error: {str(e)}", self.provider) from e
 
@@ -674,20 +800,21 @@ class ModelGateway:
                 return fallback_client.chat(messages, model=model, **kwargs)
             raise
 
-    def stream_chat(
+    async def stream_chat(
         self,
         messages: List[ChatMessage],
         provider: Optional[ModelProvider] = None,
         model: Optional[str] = None,
         allow_fallback: bool = True,
         **kwargs: Any,
-    ) -> Iterator[str]:
-        """Stream chat tokens with fallback on provider failure."""
+    ) -> AsyncIterator[str]:
+        """Stream chat tokens asynchronously with fallback on provider failure."""
         target_provider = provider or self.default_provider
         client = self.get_provider(target_provider)
 
         try:
-            yield from client.stream_chat(messages, model=model, **kwargs)
+            async for token in client.stream_chat(messages, model=model, **kwargs):
+                yield token
         except ProviderError as e:
             if allow_fallback and self.fallback_provider and self.fallback_provider != target_provider:
                 logger.warning(
@@ -695,6 +822,7 @@ class ModelGateway:
                     f"Falling back to '{self.fallback_provider.value}'."
                 )
                 fallback_client = self.get_provider(self.fallback_provider)
-                yield from fallback_client.stream_chat(messages, model=model, **kwargs)
+                async for token in fallback_client.stream_chat(messages, model=model, **kwargs):
+                    yield token
             else:
                 raise

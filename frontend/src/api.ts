@@ -76,6 +76,49 @@ export async function loginUser(payload: { email: string; password: string }): P
   return data;
 }
 
+export async function loginWithGoogle(payload: { credential?: string; email?: string; name?: string }): Promise<AuthResponse> {
+  const res = await fetch(`${BASE_URL}/api/auth/google`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || "Google sign-in failed");
+  }
+  const data = await res.json();
+  if (data.token) setAuthToken(data.token);
+  return data;
+}
+
+export async function sendEmailOtp(email: string): Promise<any> {
+  const res = await fetch(`${BASE_URL}/api/auth/otp/send`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || "Failed to dispatch verification code");
+  }
+  return res.json();
+}
+
+export async function verifyEmailOtp(email: string, code: string): Promise<AuthResponse> {
+  const res = await fetch(`${BASE_URL}/api/auth/otp/verify`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, code }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || "Invalid verification code");
+  }
+  const data = await res.json();
+  if (data.token) setAuthToken(data.token);
+  return data;
+}
+
 export async function logoutUser(): Promise<void> {
   try {
     await fetch(`${BASE_URL}/api/auth/logout`, {
@@ -183,6 +226,25 @@ export async function uploadDocument(file: File): Promise<any> {
   return res.json();
 }
 
+export async function transcribeAudio(
+  audioBlob: Blob,
+  filename: string = "recording.webm"
+): Promise<{ text: string; engine: string; success: boolean }> {
+  const formData = new FormData();
+  formData.append("file", audioBlob, filename);
+
+  const res = await fetch(`${BASE_URL}/api/audio/transcribe`, {
+    method: "POST",
+    headers: getAuthHeaders(),
+    body: formData,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || "Audio transcription failed");
+  }
+  return res.json();
+}
+
 export async function fetchDocuments(): Promise<DocumentsListResponse> {
   const res = await fetch(`${BASE_URL}/api/documents`, {
     headers: getAuthHeaders(),
@@ -204,6 +266,12 @@ export async function deleteDocument(documentId: string): Promise<{ status: stri
     throw new Error(err.detail || "Failed to delete document");
   }
   return res.json();
+}
+
+export function getDocumentViewUrl(documentId: string): string {
+  const token = getAuthToken();
+  const url = `${BASE_URL}/api/documents/${encodeURIComponent(documentId)}/view`;
+  return token ? `${url}?token=${encodeURIComponent(token)}` : url;
 }
 
 export async function runAgentWorkflow(
@@ -336,6 +404,7 @@ export async function streamUnifiedChat(
     attachments?: any[];
     preferred_provider?: string;
     verify_grounding?: boolean;
+    temperature?: number;
   },
   onEvent: (event: string, data: any) => void,
   signal?: AbortSignal

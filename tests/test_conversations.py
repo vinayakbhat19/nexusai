@@ -1,5 +1,7 @@
 """Unit tests for persistent conversation history and contextual memory."""
 
+import pytest
+
 from nexusai.db.repository import ConversationRepository
 
 
@@ -82,3 +84,95 @@ def test_telemetry_recording(tmp_path):
     assert summary["cache_hit_rate"] == 0.5
     assert summary["avg_model_ttft_ms"] == 145.2
     assert summary["p50_latency_ms"] > 0
+
+
+def test_message_attachments_persist_in_history(tmp_path):
+    repo = ConversationRepository(db_path=tmp_path / "test_attachments.db")
+    conv = repo.create_conversation(title="Doc Tag Persistence")
+    conv_id = conv["id"]
+
+    repo.add_message(
+        conversation_id=conv_id,
+        role="user",
+        content="Summarize this uploaded paper",
+        attachments=[
+            {
+                "document_id": "doc-abc-123",
+                "type": "document",
+                "filename": "rag_paper.pdf",
+                "file_size": 2048,
+            }
+        ],
+    )
+
+    fetched = repo.get_conversation(conv_id)
+    assert fetched is not None
+    assert len(fetched["messages"]) == 1
+    atts = fetched["messages"][0]["attachments"]
+    assert len(atts) == 1
+    assert atts[0]["document_id"] == "doc-abc-123"
+    assert atts[0]["filename"] == "rag_paper.pdf"
+
+
+@pytest.mark.anyio
+async def test_stream_chat_runs_web_search_without_calculator_on_hyphen():
+    from nexusai.chat.service import UnifiedChatService
+    from nexusai.embeddings.providers import MockEmbeddings
+    from nexusai.models.providers import ModelGateway
+    from nexusai.models.router import ModelRouter
+    from nexusai.retrieval.hybrid_search import BM25Index, HybridRetriever
+    from nexusai.retrieval.vector_store import QdrantVectorStore
+    from nexusai.tools.registry import BaseTool, ToolRegistry
+
+    class StubWebSearchTool(BaseTool):
+        name = "web_search"
+        description = "stub"
+        parameters = {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
+
+        def run(self, query: str):
+            return [
+                {
+                    "title": "What is RAG?",
+                    "url": "https://example.org/rag",
+                    "snippet": "Retrieval-Augmented Generation combines search with LLMs.",
+                }
+            ]
+
+    captured_messages = []
+
+    class CapturingGateway(ModelGateway):
+        async def stream_chat(self, messages, **kwargs):
+            captured_messages.extend(messages)
+            yield "RAG stands for Retrieval-Augmented Generation."
+
+    registry = ToolRegistry()
+    registry.register(StubWebSearchTool())
+
+    vstore = QdrantVectorStore(
+        collection_name="test_ws_coll",
+        in_memory=True,
+        embeddings=MockEmbeddings(dimension=384),
+    )
+    retriever = HybridRetriever(vector_store=vstore, bm25_index=BM25Index())
+    service = UnifiedChatService(
+        retriever=retriever,
+        gateway=CapturingGateway(),
+        router=ModelRouter(),
+        tool_registry=registry,
+    )
+    service.tool_registry.register(StubWebSearchTool())
+
+    events = []
+    async for chunk in service.stream_chat(
+        conversation_id="ws-conv-1",
+        query="search the web for: rag-based ai",
+        user_id="guest",
+        preferred_provider="mock",
+        verify_grounding=False,
+    ):
+        events.append(chunk)
+
+    joined = "".join(events)
+    assert '"tool": "web_search"' in joined
+    assert '"tool": "calculator"' not in joined
+    assert any("Retrieval-Augmented Generation combines search with LLMs." in m.content for m in captured_messages)

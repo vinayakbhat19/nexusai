@@ -10,6 +10,7 @@ os.environ["LANGSMITH_TRACING"] = "false"
 os.environ["LANGCHAIN_TRACING_V2"] = "false"
 os.environ["VECTOR_STORE_BACKEND"] = "in_memory"
 os.environ["DEFAULT_PROVIDER"] = "mock"
+os.environ["EMBEDDING_PROVIDER"] = "mock"
 
 
 @pytest.fixture(autouse=True)

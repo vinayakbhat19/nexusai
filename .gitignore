@@ -74,6 +74,10 @@ dmypy.json
 # NexusAI specific cache / data
 data/
 *.log
+*.db
+*.sqlite
+*.sqlite3
+
 
 
 # Node dependencies

@@ -1,0 +1,44 @@
+{
+  "title": "Foxy AI — Observability & Queue Depth",
+  "uid": "foxy-observability",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Ingestion Queue Depth (Primary Alert Signal)",
+      "targets": [{"expr": "nexusai_ingestion_queue_depth", "legendFormat": "Queue Depth"}],
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8}
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "P95 Latency (ms)",
+      "targets": [{"expr": "nexusai_p95_latency_ms", "legendFormat": "P95 Latency"}],
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8}
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Response Cache Hit Ratio",
+      "targets": [{"expr": "nexusai_cache_hit_ratio", "legendFormat": "Hit Ratio"}],
+      "gridPos": {"x": 0, "y": 8, "w": 8, "h": 6}
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Total Requests",
+      "targets": [{"expr": "nexusai_requests_total", "legendFormat": "Requests"}],
+      "gridPos": {"x": 8, "y": 8, "w": 8, "h": 6}
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Indexed Qdrant Vectors",
+      "targets": [{"expr": "nexusai_indexed_vectors", "legendFormat": "Vectors"}],
+      "gridPos": {"x": 16, "y": 8, "w": 8, "h": 6}
+    }
+  ]
+}

@@ -209,5 +209,25 @@ def serve_cmd(host: Optional[str], port: Optional[int], reload: bool) -> None:
     uvicorn.run("nexusai.api.app:app", host=server_host, port=server_port, reload=reload)
 
 
+@main.command(name="nightly-eval")
+@click.option("--drop-threshold", default=0.05, type=float, help="Max allowed metric drop before failing")
+def nightly_eval_cmd(drop_threshold: float) -> None:
+    """Execute Phase 9 nightly evaluation, store scores, and alert on metric regression."""
+    from nexusai.evaluation.regression import run_nightly_evaluation
+
+    res = run_nightly_evaluation(drop_threshold=drop_threshold, run_type="nightly")
+    recorded = res["recorded"]
+    click.secho("Nightly Evaluation Completed:", bold=True, fg="cyan")
+    click.echo(
+        f"  Queries: {recorded['total_queries']} | Recall@3: {recorded['retrieval_recall_at_3']:.2%} | "
+        f"Faithfulness: {recorded['faithfulness']:.2%} | Abstention: {recorded['abstention_accuracy']:.2%} | "
+        f"Security: {recorded['security_containment']:.2%}"
+    )
+    if res["regression"]["regression_detected"]:
+        click.secho(f"REGRESSION ALERT: {res['regression']['alerts']}", fg="red", bold=True)
+        sys.exit(1)
+    click.secho("Regression check passed.", fg="green")
+
+
 if __name__ == "__main__":
     main()

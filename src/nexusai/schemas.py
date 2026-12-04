@@ -15,6 +15,10 @@ class DocumentType(str, Enum):
     MD = "md"
     DOCX = "docx"
     CSV = "csv"
+    EXCEL = "excel"
+    IMAGE = "image"
+    AUDIO = "audio"
+    ARCHIVE = "archive"
     UNKNOWN = "unknown"
 
     @classmethod
@@ -23,10 +27,50 @@ class DocumentType(str, Enum):
         mapping = {
             "pdf": cls.PDF,
             "txt": cls.TXT,
+            "text": cls.TXT,
+            "log": cls.TXT,
+            "rtf": cls.TXT,
+            "py": cls.TXT,
+            "js": cls.TXT,
+            "jsx": cls.TXT,
+            "ts": cls.TXT,
+            "tsx": cls.TXT,
+            "json": cls.TXT,
+            "yaml": cls.TXT,
+            "yml": cls.TXT,
+            "xml": cls.TXT,
+            "html": cls.TXT,
+            "htm": cls.TXT,
+            "css": cls.TXT,
+            "sql": cls.TXT,
+            "sh": cls.TXT,
+            "ini": cls.TXT,
+            "toml": cls.TXT,
             "md": cls.MD,
             "markdown": cls.MD,
             "docx": cls.DOCX,
             "csv": cls.CSV,
+            "tsv": cls.CSV,
+            "xlsx": cls.EXCEL,
+            "xls": cls.EXCEL,
+            "png": cls.IMAGE,
+            "jpg": cls.IMAGE,
+            "jpeg": cls.IMAGE,
+            "webp": cls.IMAGE,
+            "gif": cls.IMAGE,
+            "bmp": cls.IMAGE,
+            "tif": cls.IMAGE,
+            "tiff": cls.IMAGE,
+            "svg": cls.IMAGE,
+            "mp3": cls.AUDIO,
+            "wav": cls.AUDIO,
+            "m4a": cls.AUDIO,
+            "aac": cls.AUDIO,
+            "ogg": cls.AUDIO,
+            "flac": cls.AUDIO,
+            "webm": cls.AUDIO,
+            "opus": cls.AUDIO,
+            "zip": cls.ARCHIVE,
         }
         return mapping.get(clean, cls.UNKNOWN)
 

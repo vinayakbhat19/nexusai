@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import time
-import urllib.request
 from typing import ClassVar, Optional, Tuple
+
+import httpx
 
 from nexusai.config import get_settings
 from nexusai.schemas import ModelProvider, RoutingDecision, TaskType
@@ -31,12 +32,37 @@ class ModelRouter:
         """Heuristically identify the task category from query patterns and keywords."""
         lower = text.lower()
 
+        # Explicit web search or URL fetch requests take precedence over topic keywords
+        if any(
+            w in lower
+            for w in (
+                "search the web",
+                "search web",
+                "web search",
+                "look up",
+                "http://",
+                "https://",
+            )
+        ):
+            return TaskType.TOOL_CALL
+
         # Code analysis indicators
         if any(w in lower for w in ("def ", "class ", "function", "refactor", "bug", "syntax", "codebase", "git ")):
             return TaskType.CODE_ANALYSIS
 
         # Tool execution indicators
-        if any(w in lower for w in ("calculate", "math", "sum of", "csv", "average of", "plot", "filter rows")):
+        if any(
+            w in lower
+            for w in (
+                "calculate",
+                "math",
+                "sum of",
+                "csv",
+                "average of",
+                "plot",
+                "filter rows",
+            )
+        ):
             return TaskType.TOOL_CALL
 
         # Summarization indicators
@@ -67,12 +93,12 @@ class ModelRouter:
                 return alive
 
         try:
-            req = urllib.request.Request(
-                f"{self.settings.ollama_base_url.rstrip('/')}/api/tags",
-                headers={"User-Agent": "NexusAI-HealthCheck"},
-            )
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
-                alive = resp.status == 200
+            with httpx.Client(timeout=0.5) as client:
+                resp = client.get(
+                    f"{self.settings.ollama_base_url.rstrip('/')}/api/tags",
+                    headers={"User-Agent": "NexusAI-HealthCheck"},
+                )
+                alive = resp.status_code == 200
         except Exception:
             alive = False
 

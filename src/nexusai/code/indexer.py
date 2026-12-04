@@ -6,7 +6,7 @@ import fnmatch
 import hashlib
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
 from nexusai.code.parser import CodeParser
 from nexusai.code.secret_filter import contains_secret

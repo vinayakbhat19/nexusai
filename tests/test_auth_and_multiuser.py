@@ -304,3 +304,43 @@ def test_user_retrieval_and_cache_isolation():
     chat_text = chat_resp.text
     # User 2 MUST NOT receive User 1's confidential launch code!
     assert "OMEGA-9921" not in chat_text
+
+
+def test_default_user_cannot_read_other_users_documents():
+    """Ensure default_user cannot read documents uploaded by other tenants, and stream_chat requires explicit user_id."""
+    import inspect
+    from nexusai.chat.service import UnifiedChatService
+
+    sig = inspect.signature(UnifiedChatService.stream_chat)
+    param = sig.parameters.get("user_id")
+    assert param is not None
+    # user_id must NOT have a default value (must be required)
+    assert param.default is inspect.Parameter.empty, "stream_chat must require user_id without default to prevent silent leaks"
+
+
+def test_cloud_model_access_gated_to_pro():
+    """Ensure Free tier users cannot access paid cloud providers (Gemini, OpenAI) without Pro tier."""
+    client = TestClient(app)
+    uid = uuid.uuid4().hex[:6]
+    email = f"freeuser_{uid}@nexusai.dev"
+
+    # Register free user (role="user")
+    r = client.post(
+        "/api/auth/register",
+        json={"email": email, "password": "Password123!", "name": "Free User"},
+    )
+    token = r.json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    conv = client.post("/api/conversations", json={"title": "Cloud Test"}, headers=headers).json()
+    conv_id = conv["id"]
+
+    # Free user requesting Gemini -> 403 Forbidden
+    resp = client.post(
+        "/api/chat/stream",
+        json={"conversation_id": conv_id, "query": "Hello", "preferred_provider": "gemini"},
+        headers=headers,
+    )
+    assert resp.status_code == 403
+    assert "Pro tier required" in resp.json()["detail"]
+

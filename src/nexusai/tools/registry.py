@@ -5,11 +5,46 @@ from __future__ import annotations
 import logging
 import time
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Set
 
 from nexusai.schemas import ToolCall, ToolResult
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_TOOL_WEIGHTS: Dict[str, int] = {
+    "calculator": 1,
+    "document_search": 1,
+    "codebase_search": 1,
+    "csv_analysis": 2,
+    "web_fetch": 2,
+    "web_search": 3,
+    "code_exec": 4,
+}
+
+
+@dataclass
+class ToolBudget:
+    """Per-request weighted tool execution budget preventing heavy-tool amplification."""
+
+    max_budget: int = 10
+    spent: int = 0
+    weights: Dict[str, int] = field(default_factory=lambda: dict(DEFAULT_TOOL_WEIGHTS))
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.max_budget - self.spent)
+
+    def weight_for(self, tool_name: str) -> int:
+        return max(1, int(self.weights.get(tool_name, 1)))
+
+    def can_afford(self, tool_name: str) -> bool:
+        return self.spent + self.weight_for(tool_name) <= self.max_budget
+
+    def charge(self, tool_name: str) -> int:
+        cost = self.weight_for(tool_name)
+        self.spent += cost
+        return cost
 
 
 class BaseTool(ABC):
@@ -65,8 +100,9 @@ class BaseTool(ABC):
 class ToolRegistry:
     """Central registry and dispatcher for all permitted agent tools."""
 
-    def __init__(self) -> None:
+    def __init__(self, allowlist: Optional[Set[str]] = None) -> None:
         self._tools: Dict[str, BaseTool] = {}
+        self.allowlist = allowlist
 
     def register(self, tool: BaseTool) -> None:
         """Register a tool instance."""
@@ -82,14 +118,26 @@ class ToolRegistry:
         """List all registered tools."""
         return list(self._tools.values())
 
-    def execute(self, tool_call_or_name: str | ToolCall, **kwargs: Any) -> ToolResult:
-        """Execute a tool call with strict validation."""
+    def execute(
+        self,
+        tool_call_or_name: str | ToolCall,
+        budget: Optional[ToolBudget] = None,
+        **kwargs: Any,
+    ) -> ToolResult:
+        """Execute a tool call with allowlist, budget, and argument validation."""
         if isinstance(tool_call_or_name, ToolCall):
             name = tool_call_or_name.name
             args = tool_call_or_name.arguments
         else:
             name = tool_call_or_name
             args = kwargs
+
+        if self.allowlist is not None and name not in self.allowlist:
+            return ToolResult(
+                tool_name=name,
+                success=False,
+                error=f"Tool '{name}' is blocked by tool allowlist policy.",
+            )
 
         tool = self.get(name)
         if not tool:
@@ -98,6 +146,16 @@ class ToolRegistry:
                 success=False,
                 error=f"Tool '{name}' is not registered or permitted.",
             )
+
+        if budget is not None:
+            if not budget.can_afford(name):
+                cost = budget.weight_for(name)
+                return ToolResult(
+                    tool_name=name,
+                    success=False,
+                    error=f"Tool budget exceeded for '{name}' (cost={cost}, remaining={budget.remaining}).",
+                )
+            budget.charge(name)
 
         return tool.execute(**args)
 

@@ -30,3 +30,12 @@ def test_router_user_preference():
 
     assert decision.selected_provider == ModelProvider.MOCK
     assert "Explicit user preference" in decision.reason
+
+
+def test_router_search_the_web_classification():
+    router = ModelRouter()
+
+    assert router.classify_task("search the web for: what is rag") == TaskType.TOOL_CALL
+    assert router.classify_task("search the web for: rag in ai") == TaskType.TOOL_CALL
+    assert router.classify_task("search the web for: python function syntax") == TaskType.TOOL_CALL
+    assert router.classify_task("look up retrieval augmented generation") == TaskType.TOOL_CALL

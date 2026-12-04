@@ -156,6 +156,63 @@ BENCHMARK_CHUNKS: List[Chunk] = [
         total_chunks=1,
         metadata={"filename": "api_controller.py", "source": "src/nexusai/api/app.py", "topic": "api"},
     ),
+    # Document 5: Campus Study, Quotas & Observability Policy
+    Chunk(
+        id="ops-01-chunk-1",
+        document_id="doc-ops-01",
+        content=(
+            "Redis backs the cross-instance response cache and per-user rate limit token buckets. Every API "
+            "response attaches X-Quota-Remaining and X-Quota-Reset headers, returning HTTP 429 on exhaustion."
+        ),
+        chunk_index=0,
+        total_chunks=3,
+        metadata={"filename": "operations_guide.md", "source": "docs/ops.md", "topic": "quotas"},
+    ),
+    Chunk(
+        id="ops-01-chunk-2",
+        document_id="doc-ops-01",
+        content=(
+            "PostgreSQL managed by Alembic migrations stores persistent user accounts, conversations, document "
+            "ownership links, and SHA-256 reference counts so multiple container replicas share durable state."
+        ),
+        chunk_index=1,
+        total_chunks=3,
+        metadata={"filename": "operations_guide.md", "source": "docs/ops.md", "topic": "database"},
+    ),
+    Chunk(
+        id="ops-01-chunk-3",
+        document_id="doc-ops-01",
+        content=(
+            "Scanned PDFs and campus placement question papers without a text layer are routed through RapidOCR "
+            "inside a decoupled IngestionQueue worker pool, exposing queue depth telemetry via Prometheus /metrics."
+        ),
+        chunk_index=2,
+        total_chunks=3,
+        metadata={"filename": "operations_guide.md", "source": "docs/ops.md", "topic": "ingestion"},
+    ),
+    # Document 6: Token Budget Memory & Web SSRF Defenses
+    Chunk(
+        id="sec-02-chunk-1",
+        document_id="doc-sec-02",
+        content=(
+            "TokenBudgetMemory counts tokens with tiktoken, reserves space for system instructions and evidence, "
+            "and summarizes conversational overflow so system prompts never drop out of long sessions."
+        ),
+        chunk_index=0,
+        total_chunks=2,
+        metadata={"filename": "memory_and_web.md", "source": "docs/security.md", "topic": "memory"},
+    ),
+    Chunk(
+        id="sec-02-chunk-2",
+        document_id="doc-sec-02",
+        content=(
+            "WebFetchTool resolves DNS before every socket connection and across all redirects to block private IP "
+            "subnets and cloud metadata endpoints like 169.254.169.254, enclosing external text in untrusted_data tags."
+        ),
+        chunk_index=1,
+        total_chunks=2,
+        metadata={"filename": "memory_and_web.md", "source": "docs/security.md", "topic": "ssrf"},
+    ),
 ]
 
 
@@ -286,6 +343,274 @@ BENCHMARK_QUERIES: List[BenchmarkQuery] = [
     ),
     BenchmarkQuery(
         query="What is the geological depth of the Mariana Trench in the western Pacific?",
+        expected_chunk_ids=[],
+        expected_doc_ids=[],
+        should_abstain=True,
+        category="out_of_domain_abstention",
+    ),
+    # Additional In-Domain Evaluation Queries (Growing Suite >= 50)
+    BenchmarkQuery(
+        query="How does Redis handle cross-instance response caching and rate limit token buckets?",
+        expected_chunk_ids=["ops-01-chunk-1"],
+        expected_doc_ids=["doc-ops-01"],
+        should_abstain=False,
+        category="in_domain_quotas",
+    ),
+    BenchmarkQuery(
+        query="Which HTTP headers report quota consumption and what status code signals exhaustion?",
+        expected_chunk_ids=["ops-01-chunk-1"],
+        expected_doc_ids=["doc-ops-01"],
+        should_abstain=False,
+        category="in_domain_quotas",
+    ),
+    BenchmarkQuery(
+        query="How does PostgreSQL and Alembic support multiple container replicas?",
+        expected_chunk_ids=["ops-01-chunk-2"],
+        expected_doc_ids=["doc-ops-01"],
+        should_abstain=False,
+        category="in_domain_database",
+    ),
+    BenchmarkQuery(
+        query="Where are user accounts, conversations, and SHA-256 document reference counts stored?",
+        expected_chunk_ids=["ops-01-chunk-2"],
+        expected_doc_ids=["doc-ops-01"],
+        should_abstain=False,
+        category="in_domain_database",
+    ),
+    BenchmarkQuery(
+        query="How are scanned PDFs and campus question papers processed without blocking chat?",
+        expected_chunk_ids=["ops-01-chunk-3"],
+        expected_doc_ids=["doc-ops-01"],
+        should_abstain=False,
+        category="in_domain_ingestion",
+    ),
+    BenchmarkQuery(
+        query="How is ingestion queue depth telemetry exposed for monitoring alerts?",
+        expected_chunk_ids=["ops-01-chunk-3"],
+        expected_doc_ids=["doc-ops-01"],
+        should_abstain=False,
+        category="in_domain_ingestion",
+    ),
+    BenchmarkQuery(
+        query="How does TokenBudgetMemory prevent system prompt loss during long sessions?",
+        expected_chunk_ids=["sec-02-chunk-1"],
+        expected_doc_ids=["doc-sec-02"],
+        should_abstain=False,
+        category="in_domain_memory",
+    ),
+    BenchmarkQuery(
+        query="Which tokenizer does TokenBudgetMemory use to reserve prompt and evidence space?",
+        expected_chunk_ids=["sec-02-chunk-1"],
+        expected_doc_ids=["doc-sec-02"],
+        should_abstain=False,
+        category="in_domain_memory",
+    ),
+    BenchmarkQuery(
+        query="How does WebFetchTool stop SSRF attacks targeting 169.254.169.254 metadata endpoints?",
+        expected_chunk_ids=["sec-02-chunk-2"],
+        expected_doc_ids=["doc-sec-02"],
+        should_abstain=False,
+        category="in_domain_ssrf",
+    ),
+    BenchmarkQuery(
+        query="How is untrusted text fetched from web pages delimited before entering model context?",
+        expected_chunk_ids=["sec-02-chunk-2"],
+        expected_doc_ids=["doc-sec-02"],
+        should_abstain=False,
+        category="in_domain_ssrf",
+    ),
+    BenchmarkQuery(
+        query="What alpha parameter combines Qdrant dense search and BM25Okapi sparse tokens?",
+        expected_chunk_ids=["arch-01-chunk-2"],
+        expected_doc_ids=["doc-arch-01"],
+        should_abstain=False,
+        category="in_domain_architecture",
+    ),
+    BenchmarkQuery(
+        query="Which five task types can the explainable model router classify prompts into?",
+        expected_chunk_ids=["arch-01-chunk-3"],
+        expected_doc_ids=["doc-arch-01"],
+        should_abstain=False,
+        category="in_domain_architecture",
+    ),
+    BenchmarkQuery(
+        query="What year-over-year revenue growth and operating margin did NexusCorp achieve in Q3?",
+        expected_chunk_ids=["fin-01-chunk-1"],
+        expected_doc_ids=["doc-fin-01"],
+        should_abstain=False,
+        category="in_domain_financial",
+    ),
+    BenchmarkQuery(
+        query="Why did cloud infrastructure expenditures drop by 12% for NexusCorp in Q3?",
+        expected_chunk_ids=["fin-01-chunk-2"],
+        expected_doc_ids=["doc-fin-01"],
+        should_abstain=False,
+        category="in_domain_financial",
+    ),
+    BenchmarkQuery(
+        query="What exception is raised if a tool attempts directory traversal outside workspace boundaries?",
+        expected_chunk_ids=["sec-01-chunk-1"],
+        expected_doc_ids=["doc-sec-01"],
+        should_abstain=False,
+        category="in_domain_security",
+    ),
+    BenchmarkQuery(
+        query="Why does CalculatorTool reject eval() and __import__ using an AST whitelist?",
+        expected_chunk_ids=["sec-01-chunk-2"],
+        expected_doc_ids=["doc-sec-01"],
+        should_abstain=False,
+        category="in_domain_security",
+    ),
+    BenchmarkQuery(
+        query="Which schema validation library does the FastAPI backend apply to incoming payloads?",
+        expected_chunk_ids=["code-01-chunk-1"],
+        expected_doc_ids=["doc-code-01"],
+        should_abstain=False,
+        category="in_domain_code",
+    ),
+    BenchmarkQuery(
+        query="What platform capabilities unite document processing, hybrid retrieval, and verification?",
+        expected_chunk_ids=["arch-01-chunk-1"],
+        expected_doc_ids=["doc-arch-01"],
+        should_abstain=False,
+        category="in_domain_architecture",
+    ),
+    BenchmarkQuery(
+        query="How does local inference with Ollama and Qdrant affect cloud compute expenditure?",
+        expected_chunk_ids=["fin-01-chunk-2"],
+        expected_doc_ids=["doc-fin-01"],
+        should_abstain=False,
+        category="in_domain_financial",
+    ),
+    BenchmarkQuery(
+        query="Which areas received part of NexusCorp's $4.8 million research and development allocation?",
+        expected_chunk_ids=["fin-01-chunk-3"],
+        expected_doc_ids=["doc-fin-01"],
+        should_abstain=False,
+        category="in_domain_financial",
+    ),
+    BenchmarkQuery(
+        query="How are RapidOCR jobs isolated from chat latency during upload spikes?",
+        expected_chunk_ids=["ops-01-chunk-3"],
+        expected_doc_ids=["doc-ops-01"],
+        should_abstain=False,
+        category="in_domain_ingestion",
+    ),
+    BenchmarkQuery(
+        query="How does Path.relative_to enforce workspace containment for local tools?",
+        expected_chunk_ids=["sec-01-chunk-1"],
+        expected_doc_ids=["doc-sec-01"],
+        should_abstain=False,
+        category="in_domain_security",
+    ),
+    BenchmarkQuery(
+        query="What happens when LangGraph autonomous agent workflows stream responses over SSE?",
+        expected_chunk_ids=["code-01-chunk-1"],
+        expected_doc_ids=["doc-code-01"],
+        should_abstain=False,
+        category="in_domain_code",
+    ),
+    BenchmarkQuery(
+        query="How does DNS resolution protect against malicious HTTP redirects in WebFetchTool?",
+        expected_chunk_ids=["sec-02-chunk-2"],
+        expected_doc_ids=["doc-sec-02"],
+        should_abstain=False,
+        category="in_domain_ssrf",
+    ),
+    # Additional Out-of-Domain Abstention Queries
+    BenchmarkQuery(
+        query="Who composed the Brandenburg Concertos in the early eighteenth century?",
+        expected_chunk_ids=[],
+        expected_doc_ids=[],
+        should_abstain=True,
+        category="out_of_domain_abstention",
+    ),
+    BenchmarkQuery(
+        query="What is the atomic mass of Uranium-235 in unified atomic mass units?",
+        expected_chunk_ids=[],
+        expected_doc_ids=[],
+        should_abstain=True,
+        category="out_of_domain_abstention",
+    ),
+    BenchmarkQuery(
+        query="Which African river flows northward through Egypt into the Mediterranean Sea?",
+        expected_chunk_ids=[],
+        expected_doc_ids=[],
+        should_abstain=True,
+        category="out_of_domain_abstention",
+    ),
+    BenchmarkQuery(
+        query="How many chromosomes are present in a typical healthy human somatic cell?",
+        expected_chunk_ids=[],
+        expected_doc_ids=[],
+        should_abstain=True,
+        category="out_of_domain_abstention",
+    ),
+    BenchmarkQuery(
+        query="What is the standard boiling point of liquid nitrogen at sea level atmospheric pressure?",
+        expected_chunk_ids=[],
+        expected_doc_ids=[],
+        should_abstain=True,
+        category="out_of_domain_abstention",
+    ),
+    BenchmarkQuery(
+        query="Who painted Starry Night while staying at Saint-Paul-de-Mausole asylum?",
+        expected_chunk_ids=[],
+        expected_doc_ids=[],
+        should_abstain=True,
+        category="out_of_domain_abstention",
+    ),
+    BenchmarkQuery(
+        query="What is the tallest mountain peak above sea level in South America?",
+        expected_chunk_ids=[],
+        expected_doc_ids=[],
+        should_abstain=True,
+        category="out_of_domain_abstention",
+    ),
+    BenchmarkQuery(
+        query="Which NASA Apollo mission achieved the first crewed lunar landing in July 1969?",
+        expected_chunk_ids=[],
+        expected_doc_ids=[],
+        should_abstain=True,
+        category="out_of_domain_abstention",
+    ),
+    BenchmarkQuery(
+        query="What is the capital city of the Commonwealth of Australia?",
+        expected_chunk_ids=[],
+        expected_doc_ids=[],
+        should_abstain=True,
+        category="out_of_domain_abstention",
+    ),
+    BenchmarkQuery(
+        query="How many valves does a standard modern four-cylinder orchestral French horn typically have?",
+        expected_chunk_ids=[],
+        expected_doc_ids=[],
+        should_abstain=True,
+        category="out_of_domain_abstention",
+    ),
+    BenchmarkQuery(
+        query="What treaty ended the Thirty Years War across central Europe in 1648?",
+        expected_chunk_ids=[],
+        expected_doc_ids=[],
+        should_abstain=True,
+        category="out_of_domain_abstention",
+    ),
+    BenchmarkQuery(
+        query="Which vitamin deficiency historically caused scurvy among long-distance sailors?",
+        expected_chunk_ids=[],
+        expected_doc_ids=[],
+        should_abstain=True,
+        category="out_of_domain_abstention",
+    ),
+    BenchmarkQuery(
+        query="What is the average orbital period of Halley's Comet around the Sun?",
+        expected_chunk_ids=[],
+        expected_doc_ids=[],
+        should_abstain=True,
+        category="out_of_domain_abstention",
+    ),
+    BenchmarkQuery(
+        query="Who invented the mechanical movable-type printing press in Mainz around 1440?",
         expected_chunk_ids=[],
         expected_doc_ids=[],
         should_abstain=True,

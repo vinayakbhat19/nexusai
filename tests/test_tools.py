@@ -15,6 +15,8 @@ from nexusai.tools import (
     CSVAnalysisTool,
     DocumentSearchTool,
     ToolRegistry,
+    WebFetchTool,
+    WebSearchTool,
 )
 
 
@@ -156,3 +158,173 @@ def test_tool_registry():
     unknown_result = registry.execute("unregistered_tool")
     assert unknown_result.success is False
     assert "not registered" in unknown_result.error
+
+
+def test_fetch_refuses_private_ip():
+    tool = WebFetchTool()
+    for bad_url in [
+        "http://127.0.0.1:8000/admin",
+        "http://localhost:6379",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/secrets",
+        "http://192.168.1.1/",
+        "http://[::1]/",
+    ]:
+        result = tool.execute(url=bad_url)
+        assert result.success is False
+        assert any(
+            term in (result.error or "").lower()
+            for term in ["private", "blocked", "ssrf", "loopback", "forbidden", "refused", "invalid"]
+        )
+
+
+def test_fetch_refuses_redirect_to_private_ip(monkeypatch):
+    import httpx
+
+    tool = WebFetchTool()
+
+    monkeypatch.setattr(
+        "nexusai.tools.web_fetch.validate_url_safe",
+        lambda url: (
+            None
+            if "example.com" in url
+            else (
+                (_ for _ in ()).throw(ValueError("SSRF protection: access to private IP blocked"))
+                if any(x in url for x in ("169.254.169.254", "127.0.0.1", "localhost"))
+                else None
+            )
+        ),
+    )
+
+    class MockClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def get(self, url):
+            return httpx.Response(
+                status_code=302,
+                headers={"Location": "http://169.254.169.254/latest/meta-data"},
+                request=httpx.Request("GET", url),
+            )
+
+    monkeypatch.setattr(httpx, "Client", MockClient)
+
+    res = tool.execute(url="https://example.com/redirect-to-aws")
+    assert res.success is False
+    assert "SSRF protection" in res.error
+
+
+def test_fetch_extracts_html_content(monkeypatch):
+    import httpx
+
+    tool = WebFetchTool()
+    monkeypatch.setattr("nexusai.tools.web_fetch.validate_url_safe", lambda url: None)
+
+    html_payload = (
+        "<html><body><h1>Placement Notice</h1>"
+        "<p>Google campus recruitment begins tomorrow for CS students.</p></body></html>"
+    )
+
+    class MockSuccessClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def get(self, url):
+            return httpx.Response(
+                status_code=200,
+                headers={"content-type": "text/html; charset=utf-8"},
+                text=html_payload,
+                request=httpx.Request("GET", url),
+            )
+
+    monkeypatch.setattr(httpx, "Client", MockSuccessClient)
+
+    res = tool.execute(url="https://example.com/notices")
+    assert res.success is True
+    assert "Placement Notice" in res.output or "Google campus recruitment" in res.output
+
+
+def test_web_search_tool(monkeypatch):
+    import duckduckgo_search
+
+    tool = WebSearchTool()
+
+    class MockDDGS:
+        def text(self, query, max_results=5):
+            return [
+                {
+                    "title": "FastAPI Documentation",
+                    "href": "https://fastapi.tiangolo.com",
+                    "body": "FastAPI framework, high performance, easy to learn.",
+                }
+            ]
+
+    monkeypatch.setattr(duckduckgo_search, "DDGS", MockDDGS)
+
+    res = tool.execute(query="FastAPI python", max_results=3)
+    assert res.success is True
+    assert len(res.output) == 1
+    assert res.output[0]["title"] == "FastAPI Documentation"
+    assert res.output[0]["url"] == "https://fastapi.tiangolo.com"
+
+
+def test_web_search_empty_query():
+    tool = WebSearchTool()
+    res = tool.execute(query="   ")
+    assert res.success is True
+    assert res.output == []
+
+
+def test_code_exec_builds_hardened_docker_cmd_and_fails_closed(monkeypatch):
+    import subprocess
+    from nexusai.tools.code_exec import CodeExecTool
+
+    tool = CodeExecTool(timeout_seconds=5)
+    cmd = tool.build_docker_command("print(2 + 2)")
+    assert "docker" in cmd[0]
+    assert "--network=none" in cmd
+    assert "--read-only" in cmd
+    assert "--memory=128m" in cmd
+    assert "--cpus=0.5" in cmd
+    assert "--pids-limit=32" in cmd
+
+    # Verify fail-closed when Docker daemon / binary is unavailable
+    def fail_run(*args, **kwargs):
+        raise FileNotFoundError("docker not installed")
+
+    monkeypatch.setattr(subprocess, "run", fail_run)
+    res = tool.execute(code="print(2 + 2)")
+    assert res.success is False
+    assert "sandbox" in res.error.lower() or "docker" in res.error.lower()
+
+
+def test_tool_registry_enforces_weighted_budget():
+    from nexusai.tools.calculator import CalculatorTool
+    from nexusai.tools.registry import ToolBudget, ToolRegistry
+
+    registry = ToolRegistry()
+    registry.register(CalculatorTool())
+
+    budget = ToolBudget(max_budget=4)
+    r1 = registry.execute("calculator", budget=budget, expression="2 + 2")
+    assert r1.success is True
+    assert budget.remaining == 3
+
+    # Heavy tool weight exceeding remaining budget is blocked cleanly
+    r_blocked = registry.execute("calculator", budget=ToolBudget(max_budget=0), expression="2 + 2")
+    assert r_blocked.success is False
+    assert "budget" in r_blocked.error.lower()
+
+

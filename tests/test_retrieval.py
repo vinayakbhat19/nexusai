@@ -190,3 +190,200 @@ def test_vector_store_get_all_documents_and_sync(vector_store):
     retriever.delete_document("doc-100")
     assert vector_store.count() == 0
     assert bm25.count() == 0
+
+
+def test_reranker_enabled_by_default():
+    from nexusai.retrieval.reranker import CrossEncoderReranker
+    reranker = CrossEncoderReranker()
+    assert reranker.enabled is True
+
+
+def test_reranker_reorders_results():
+    from nexusai.retrieval.reranker import CrossEncoderReranker
+    from nexusai.schemas import Chunk, SearchResult
+
+    chunk1 = Chunk(document_id="d1", content="Weather forecast in Mumbai is sunny today.", chunk_index=0)
+    chunk2 = Chunk(document_id="d2", content="Python packaging uses pyproject.toml and setuptools build backends.", chunk_index=0)
+
+    results = [
+        SearchResult(chunk=chunk1, score=0.9, retrieval_type="dense"),
+        SearchResult(chunk=chunk2, score=0.5, retrieval_type="dense"),
+    ]
+
+    reranker = CrossEncoderReranker(enabled=True)
+    reranked = reranker.rerank(query="How does Python packaging work with pyproject.toml?", results=results)
+
+    assert len(reranked) == 2
+    assert reranked[0].chunk.document_id == "d2"
+    assert reranked[0].score > reranked[1].score
+
+
+def test_qdrant_server_client_initialization(monkeypatch, mock_embeddings):
+    from unittest.mock import MagicMock
+    import nexusai.retrieval.vector_store as vs_module
+
+    mock_qdrant_client_cls = MagicMock()
+    mock_instance = MagicMock()
+    mock_instance.get_collections.return_value.collections = []
+    mock_qdrant_client_cls.return_value = mock_instance
+    monkeypatch.setattr(vs_module, "QdrantClient", mock_qdrant_client_cls)
+
+    # Should accept url and api_key and pass them directly to QdrantClient
+    vstore = vs_module.QdrantVectorStore(
+        collection_name="remote_col",
+        url="http://remote-qdrant:6333",
+        api_key="remote-secret-key",
+        embeddings=mock_embeddings,
+    )
+
+    mock_qdrant_client_cls.assert_called_with(
+        url="http://remote-qdrant:6333",
+        api_key="remote-secret-key",
+    )
+    assert vstore.client == mock_instance
+
+
+def test_qdrant_credentials_masked_in_config():
+    from nexusai.config import Settings
+
+    settings = Settings(
+        qdrant_api_key="super-secret-qdrant-key",
+    )
+    assert hasattr(settings, "qdrant_api_key")
+    assert settings.qdrant_api_key == "super-secret-qdrant-key"
+    masked = settings.masked_dict()
+    assert masked.get("qdrant_api_key") == "sup...key"
+
+
+def test_query_embedding_cache_and_bounded_reranker():
+    from nexusai.embeddings.providers import CachedEmbeddings, MockEmbeddings
+    from nexusai.retrieval.reranker import CrossEncoderReranker
+    from nexusai.schemas import Chunk, SearchResult
+
+    class CountingEmbeddings(MockEmbeddings):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def embed_query(self, text: str) -> list[float]:
+            self.calls += 1
+            return super().embed_query(text)
+
+    base = CountingEmbeddings()
+    cached = CachedEmbeddings(base, max_size=64)
+    v1 = cached.embed_query("how does rrf work?")
+    v2 = cached.embed_query("how does rrf work?")
+    assert v1 == v2
+    assert base.calls == 1
+
+    # Bounded reranker caps candidates scored before reranking
+    candidates = [
+        SearchResult(
+            chunk=Chunk(document_id=f"d-{i}", content=f"Passage {i} about python.", chunk_index=0),
+            score=1.0 / (i + 1),
+            retrieval_type="dense",
+        )
+        for i in range(15)
+    ]
+    reranker = CrossEncoderReranker(enabled=True, max_candidates=5)
+    reranked = reranker.rerank(query="python", results=candidates, top_k=10)
+    assert len(reranked) <= 5
+
+
+def test_qdrant_add_chunks_embeds_in_batches():
+    from nexusai.embeddings.providers import MockEmbeddings
+
+    batch_sizes_seen = []
+
+    class RecordingEmbeddings(MockEmbeddings):
+        def embed_documents(self, texts):
+            batch_sizes_seen.append(len(texts))
+            return super().embed_documents(texts)
+
+    store = QdrantVectorStore(
+        collection_name="test_batched_upsert",
+        in_memory=True,
+        embeddings=RecordingEmbeddings(dimension=64),
+    )
+    chunks = [
+        Chunk(document_id="doc-batch", content=f"Chunk {i}", chunk_index=i)
+        for i in range(25)
+    ]
+    added = store.add_chunks(chunks, batch_size=8)
+    assert added == 25
+    assert len(batch_sizes_seen) == 4
+    assert max(batch_sizes_seen) <= 8
+
+
+def test_local_embeddings_microbatches_fastembed():
+    import numpy as np
+    from nexusai.embeddings.providers import LocalEmbeddings
+
+    emb = LocalEmbeddings.__new__(LocalEmbeddings)
+    emb._dimension = 4
+    emb._fallback = None
+    calls = []
+
+    class FakeFastEmbed:
+        def embed(self, texts, batch_size=8):
+            calls.append((len(texts), batch_size))
+            return [np.array([0.1, 0.2, 0.3, 0.4]) for _ in texts]
+
+    emb._model = FakeFastEmbed()
+    vectors = emb.embed_documents([f"text-{i}" for i in range(20)])
+    assert len(vectors) == 20
+    assert len(calls) >= 2
+    assert all(sz <= 8 for sz, _ in calls)
+
+
+def test_vector_store_search_falls_back_on_404_query_points(monkeypatch):
+    from qdrant_client.http.exceptions import UnexpectedResponse
+    from nexusai.embeddings.providers import MockEmbeddings
+
+    store = QdrantVectorStore(
+        collection_name="test_404_fallback",
+        in_memory=True,
+        embeddings=MockEmbeddings(dimension=64),
+    )
+    store.settings.qdrant_url = "http://qdrant:6333"
+
+    def _raise_404(*args, **kwargs):
+        raise UnexpectedResponse(
+            status_code=404,
+            reason_phrase="Not Found",
+            content=b"",
+            headers={},
+        )
+
+    monkeypatch.setattr(store.client, "query_points", _raise_404)
+
+    class _FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "result": [
+                    {
+                        "id": "pt-1",
+                        "score": 0.91,
+                        "payload": {
+                            "chunk_id": "chunk-1",
+                            "document_id": "doc-1",
+                            "content": "Speed = Distance / Time",
+                            "chunk_index": 0,
+                            "total_chunks": 1,
+                            "metadata": {"source": "aptitude.pdf"},
+                        },
+                    }
+                ]
+            }
+
+    import httpx
+
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: _FakeResp())
+    results = store.search("train formula", top_k=3)
+    assert len(results) == 1
+    assert "Speed = Distance / Time" in results[0].chunk.content
+    assert results[0].score == 0.91
+

@@ -260,7 +260,9 @@ def test_admin_logout_revokes_session(client: TestClient) -> None:
 
 def test_x_admin_key_programmatic_access(client: TestClient) -> None:
     """Acceptance Test: Direct machine/CLI access via X-Admin-Key still succeeds."""
-    headers = {"X-Admin-Key": "nexus-admin-secret-2026"}
+    from nexusai.config import get_settings
+
+    headers = {"X-Admin-Key": get_settings().admin_api_key}
     resp = client.get("/api/admin/overview", headers=headers)
     assert resp.status_code == 200
     assert resp.json()["system_status"] == "operational"

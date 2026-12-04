@@ -1,0 +1,11 @@
+groups:
+  - name: nexusai_queue_alerts
+    rules:
+      - alert: HighIngestionQueueDepth
+        expr: nexusai_ingestion_queue_depth > 10
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ingestion worker queue depth elevated"
+          description: "nexusai_ingestion_queue_depth exceeded 10 jobs for over 1 minute (queue depth rises before latency)."

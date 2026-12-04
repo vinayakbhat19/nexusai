@@ -77,3 +77,40 @@ def test_comprehensive_benchmark_suite():
     assert "10_security_sandboxing" in report
     assert "11_code_quality" in report
     assert report["10_security_sandboxing"]["security_containment_rate"] == 1.0
+
+
+def test_benchmark_suite_has_at_least_50_queries():
+    from nexusai.evaluation.benchmark_suite import BENCHMARK_QUERIES
+
+    assert len(BENCHMARK_QUERIES) >= 50
+
+
+def test_eval_scores_persistence_and_regression_alert(tmp_path):
+    from nexusai.db.repository import ConversationRepository
+    from nexusai.evaluation.regression import check_eval_regression
+
+    repo = ConversationRepository(db_path=tmp_path / "eval_test.db")
+    repo.record_eval_score(
+        run_type="nightly",
+        retrieval_recall_at_3=0.92,
+        faithfulness=0.90,
+        abstention_accuracy=0.95,
+        security_containment=1.0,
+        total_queries=50,
+    )
+    repo.record_eval_score(
+        run_type="nightly",
+        retrieval_recall_at_3=0.80,
+        faithfulness=0.82,
+        abstention_accuracy=0.95,
+        security_containment=1.0,
+        total_queries=50,
+    )
+
+    history = repo.get_recent_eval_scores(limit=5)
+    assert len(history) == 2
+
+    alert = check_eval_regression(repo, drop_threshold=0.05)
+    assert alert["regression_detected"] is True
+    assert "retrieval_recall_at_3" in alert["alerts"]
+    assert "faithfulness" in alert["alerts"]

@@ -23,18 +23,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Python package dependencies
-COPY pyproject.toml requirements-dev.txt ./
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir ".[all]"
-
-# Copy application source code and built frontend distribution
+# Install Python package dependencies with source layout present for setuptools egg_info
+COPY pyproject.toml README.md requirements-dev.txt ./
 COPY src/ ./src/
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -e ".[dev,rag,agents,api,observability]" && \
+    pip uninstall -y opencv-python && \
+    pip install --no-cache-dir opencv-python-headless
+
+# Copy migrations, benchmark snapshot, tests, and built frontend distribution
+COPY alembic.ini ./
+COPY alembic/ ./alembic/
+COPY benchmark_results.json ./
 COPY tests/ ./tests/
 COPY --from=frontend-builder /build/dist ./frontend/dist
-
-# Install editable application
-RUN pip install --no-cache-dir -e .
 
 # Create persistent storage directories
 RUN mkdir -p /app/data/qdrant /app/data/uploads
@@ -51,5 +53,5 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -f http://localhost:8000/health || exit 1
 
-ENTRYPOINT ["nexusai", "serve", "--host", "0.0.0.0", "--port", "8000"]
+ENTRYPOINT ["sh", "-c", "alembic upgrade head && exec nexusai serve --host 0.0.0.0 --port 8000"]
 

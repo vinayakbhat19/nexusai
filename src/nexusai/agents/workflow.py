@@ -16,11 +16,11 @@ from nexusai.tools.calculator import CalculatorTool
 from nexusai.tools.codebase_search import CodebaseSearchTool
 from nexusai.tools.csv_analysis import CSVAnalysisTool
 from nexusai.tools.document_search import DocumentSearchTool
-from nexusai.tools.registry import ToolRegistry
+from nexusai.tools.registry import ToolBudget, ToolRegistry
 
 logger = logging.getLogger(__name__)
 
-SYSTEM_PROMPT_TEMPLATE = """You are Foxy 3.8B, an autonomous agent capable of reasoning and using tools.
+SYSTEM_PROMPT_TEMPLATE = """You are Foxy AI, an autonomous agent capable of reasoning and using tools.
 Solve the user's task using the following reasoning format:
 
 Thought: reason about what to do next
@@ -48,6 +48,8 @@ class AgentState(TypedDict):
     final_answer: Optional[str]
     iteration_count: int
     max_iterations: int
+    budget_spent: int
+    max_budget: int
     abstained: bool
     error: Optional[str]
 
@@ -168,8 +170,12 @@ class AgentWorkflow:
                     "pending_tool_call": None,
                 }
 
-        # Execute tool via registry
-        result = self.registry.execute(tool_call)
+        # Execute tool via registry guarded by per-request weighted ToolBudget
+        budget = ToolBudget(
+            max_budget=state.get("max_budget", self.max_iterations * 2),
+            spent=state.get("budget_spent", 0),
+        )
+        result = self.registry.execute(tool_call, budget=budget)
         results.append(result)
 
         obs_str = str(result.output) if result.success else f"Tool Error: {result.error}"
@@ -189,6 +195,7 @@ class AgentWorkflow:
             "steps": steps,
             "tool_results": results,
             "iteration_count": iteration,
+            "budget_spent": budget.spent,
             "pending_tool_call": None,
         }
 
@@ -249,6 +256,8 @@ class AgentWorkflow:
             "final_answer": None,
             "iteration_count": 0,
             "max_iterations": self.max_iterations,
+            "budget_spent": 0,
+            "max_budget": self.max_iterations * 2,
             "abstained": False,
             "error": None,
         }
