@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from "react";
+import { MarkdownMessage } from "./MarkdownMessage";
 import {
   MessageSquare,
   Plus,
@@ -189,6 +190,23 @@ export function App() {
   const [activeConvId, setActiveConvId] = useState<string>("");
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [navTab, setNavTab] = useState<"chat" | "history" | "files">("chat");
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [historySearch, setHistorySearch] = useState("");
+  const [themeMode, setThemeMode] = useState<"light" | "dark" | "auto">(() => {
+    return (localStorage.getItem("foxy_theme") as "light" | "dark" | "auto") || "dark";
+  });
+
+  useEffect(() => {
+    localStorage.setItem("foxy_theme", themeMode);
+    const resolved =
+      themeMode === "auto"
+        ? window.matchMedia("(prefers-color-scheme: light)").matches
+          ? "light"
+          : "dark"
+        : themeMode;
+    document.documentElement.setAttribute("data-theme", resolved);
+  }, [themeMode]);
 
   // Uploaded Media & Documents
   const [mediaFiles, setMediaFiles] = useState<any[]>([]);
@@ -1101,260 +1119,265 @@ export function App() {
   // VIEW 2: CLEAN MINIMALIST CHAT INTERFACE
   // ==========================================================================
   return (
-    <div className="foxy-app-shell">
-      {/* ====================================================================
-          LEFT SIDEBAR: MASCOT + NEW CHAT + MEDIA + PLUGINS + THREADS + USER
-          ==================================================================== */}
-      <aside className={`foxy-sidebar ${!sidebarOpen ? "closed" : ""}`}>
-        <div className="sidebar-header">
-          <div className="brand-badge">
-            <FoxMascot size={30} animate={false} />
-            <span>
-              Foxy <span className="accent">AI</span>
-            </span>
-          </div>
-          <button
-            onClick={() => setSidebarOpen(false)}
-            className="conv-item"
-            title="Collapse sidebar"
-          >
-            <X size={18} />
-          </button>
-        </div>
-
-        <button className="new-chat-btn" onClick={startNewChat}>
-          <Plus size={18} />
-          <span>New Chat</span>
+    <div className="foxy-shell">
+      {/* Floating Top Pill Bar */}
+      <header className="foxy-floating-nav">
+        <button
+          onClick={() => {
+            setNavTab("chat");
+            setActiveConvId("");
+            setMessages([]);
+          }}
+          className="nav-pill"
+          title="New Chat"
+        >
+          <FoxMascot size={22} animate={false} />
+          <span>Foxy AI</span>
         </button>
 
-        {/* Media & Files Section */}
-        <div className="sidebar-group-label">
-          <Paperclip size={13} />
-          <span>Media & Files</span>
-          <span className="sidebar-counter-tag">{mediaFiles.length}</span>
-        </div>
-        <div className="sidebar-media-tray">
-          {mediaFiles.length > 0 ? (
-            mediaFiles.map((doc) => (
-              <div
-                key={doc.id || doc.document_id}
-                className="media-item-row"
-                onClick={() =>
-                  setPreviewDoc({
-                    id: doc.id || doc.document_id,
-                    filename: doc.display_filename || doc.filename || "Document",
-                    file_extension: doc.file_extension,
-                  })
-                }
-                title="Click to view directly in app without downloading"
-              >
-                {(doc.display_filename || doc.filename || "").toLowerCase().endsWith(".pdf") ? (
-                  <FileText size={15} color="var(--fox-primary)" />
-                ) : (doc.display_filename || doc.filename || "").match(/\.(csv|tsv|xlsx|xls)$/i) ? (
-                  <Table size={15} color="var(--accent-yellow)" />
-                ) : (doc.display_filename || doc.filename || "").match(/\.(png|jpg|jpeg|webp|gif|bmp|tif|tiff|svg)$/i) ? (
-                  <ImageIcon size={15} color="var(--accent-pink)" />
-                ) : (doc.display_filename || doc.filename || "").match(/\.(mp3|wav|m4a|aac|ogg|flac|webm|opus)$/i) ? (
-                  <Volume2 size={15} color="var(--accent-emerald)" />
-                ) : (
-                  <File size={15} color="var(--accent-cyan)" />
-                )}
-                <span className="media-item-title">
-                  {doc.display_filename || doc.filename}
-                </span>
-                <Eye size={13} className="media-view-icon" />
-              </div>
-            ))
-          ) : (
-            <div className="sidebar-subtext-empty">
-              No files yet. Upload PDFs or data via +
-            </div>
-          )}
-        </div>
-
-        {/* Active Plugins & Capabilities */}
-        <div className="sidebar-group-label">
-          <Cpu size={13} />
-          <span>Active Plugins</span>
-        </div>
-        <div className="sidebar-plugins-tray">
-          <div
-            className={`plugin-tag ${webSearchEnabled ? "active" : ""}`}
-            onClick={() => setWebSearchEnabled(!webSearchEnabled)}
-            title="Click to toggle live web search"
+        <nav className="nav-segmented" aria-label="Primary">
+          <button
+            className={`nav-seg-btn ${navTab === "chat" ? "active" : ""}`}
+            onClick={() => setNavTab("chat")}
           >
-            <Globe size={12} />
-            <span>Web Search {webSearchEnabled ? "• Active" : "• Standby"}</span>
-          </div>
-          <div className="plugin-tag active">
-            <Layers size={12} />
-            <span>Hybrid RAG Engine</span>
-          </div>
-          <div className="plugin-tag active">
-            <Shield size={12} />
-            <span>AI Guardrails</span>
-          </div>
-        </div>
+            Chat
+          </button>
+          <button
+            className={`nav-seg-btn ${navTab === "history" ? "active" : ""}`}
+            onClick={() => setNavTab("history")}
+          >
+            History
+          </button>
+          <button
+            className={`nav-seg-btn ${navTab === "files" ? "active" : ""}`}
+            onClick={() => setNavTab("files")}
+          >
+            Documents
+          </button>
+        </nav>
 
-        {/* Conversation Threads */}
-        <div className="sidebar-group-label">
-          <MessageSquare size={13} />
-          <span>Conversations</span>
-        </div>
-        <div className="conv-list">
+        <div className="user-menu-wrap">
           {currentUser ? (
-            conversations.length > 0 ? (
-              conversations.map((c) => (
-                <div
-                  key={c.id}
-                  className={`conv-item ${c.id === activeConvId ? "active" : ""}`}
-                  onClick={() => selectConversation(c.id)}
-                >
-                  <MessageSquare size={14} style={{ flexShrink: 0, marginRight: 8 }} />
-                  <span className="conv-title">{c.title || "Untitled Conversation"}</span>
+            <>
+              <button
+                className="nav-pill"
+                onClick={() => setUserMenuOpen((v) => !v)}
+              >
+                <span>{currentUser.name || currentUser.email}</span>
+                <span className="avatar-dot">
+                  {(currentUser.name || currentUser.email).charAt(0).toUpperCase()}
+                </span>
+              </button>
+              {userMenuOpen && (
+                <div className="user-dropdown">
+                  <div className="user-dropdown-header">
+                    <div className="user-dropdown-name">{currentUser.name || currentUser.email}</div>
+                    <div className="user-dropdown-sub">
+                      {currentUser.role === "admin" ? "Admin Tier" : "Free plan"}
+                    </div>
+                  </div>
+                  <div className="dropdown-item" style={{ cursor: "default" }}>
+                    <span>Theme</span>
+                    <div className="theme-toggle-group">
+                      {(["light", "dark", "auto"] as const).map((mode) => (
+                        <button
+                          key={mode}
+                          className={`theme-toggle-btn ${themeMode === mode ? "active" : ""}`}
+                          onClick={() => setThemeMode(mode)}
+                        >
+                          {mode.charAt(0).toUpperCase() + mode.slice(1)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {currentUser.role === "admin" && (
+                    <button
+                      className="dropdown-item"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        handleOpenAdmin();
+                      }}
+                    >
+                      <span>Admin Panel</span>
+                      <Sliders size={14} />
+                    </button>
+                  )}
                   <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      deleteConversation(c.id).then(() =>
-                        loadUserConversations(currentUser.id)
-                      );
+                    className="dropdown-item danger"
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      handleLogout();
                     }}
-                    title="Delete thread"
-                    style={{ opacity: 0.5 }}
                   >
-                    <Trash2 size={13} />
+                    <span>Log out</span>
+                    <LogOut size={14} />
                   </button>
                 </div>
-              ))
-            ) : (
-              <div className="sidebar-subtext-empty">
-                No conversation history yet.
-              </div>
-            )
+              )}
+            </>
           ) : (
-            <div className="sidebar-subtext-empty">
-              Session active. Sign in to sync across devices.
-            </div>
+            <button
+              className="nav-pill"
+              onClick={() => {
+                setAuthMode("signin");
+                setShowAuthModal(true);
+              }}
+            >
+              Sign in
+            </button>
           )}
         </div>
+      </header>
 
-        {/* Sidebar Footer: Profile & Tier */}
-        <div className="sidebar-footer">
-          {currentUser ? (
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%" }}>
-              <div className="user-profile-pill">
-                <div className="avatar-circle">
-                  {currentUser.name ? currentUser.name[0].toUpperCase() : "U"}
-                </div>
-                <div style={{ display: "flex", flexDirection: "column" }}>
-                  <span style={{ fontWeight: 600, fontSize: 13 }}>{currentUser.name}</span>
-                  <span style={{ fontSize: 11, color: "var(--text-muted)", textTransform: "capitalize" }}>
-                    {currentUser.role} Tier
-                  </span>
-                </div>
-              </div>
-              <div style={{ display: "flex", gap: 6 }}>
-                {currentUser.role === "admin" && (
-                  <button
-                    onClick={handleOpenAdmin}
-                    className="admin-nav-pill"
-                    title="Open Evaluation & Benchmark Dashboard"
-                  >
-                    <Sliders size={14} />
-                  </button>
-                )}
-                <button onClick={handleLogout} title="Log out" style={{ opacity: 0.7 }}>
-                  <LogOut size={16} />
+      <div className="foxy-workspace">
+        <main className="foxy-main-col">
+          {navTab === "history" ? (
+            <div className="history-view">
+              <h1 className="history-title">YOUR CONVERSATIONS</h1>
+              <p className="welcome-subtitle" style={{ marginBottom: 0 }}>
+                Every conversation you&apos;ve had, pick up where you left off.
+              </p>
+              <input
+                type="text"
+                className="history-search"
+                placeholder="Search conversations"
+                value={historySearch}
+                onChange={(e) => setHistorySearch(e.target.value)}
+              />
+              {(() => {
+                const filtered = conversations.filter((c) =>
+                  (c.title || "Untitled").toLowerCase().includes(historySearch.toLowerCase())
+                );
+                const today = new Date();
+                today.setHours(0, 0, 0, 0);
+                const yesterday = new Date(today);
+                yesterday.setDate(yesterday.getDate() - 1);
+                const groups: { label: string; items: typeof filtered }[] = [];
+                const todayItems = filtered.filter((c) => new Date(c.updated_at) >= today);
+                const yesterdayItems = filtered.filter((c) => {
+                  const d = new Date(c.updated_at);
+                  return d >= yesterday && d < today;
+                });
+                const olderItems = filtered.filter((c) => new Date(c.updated_at) < yesterday);
+                if (todayItems.length) groups.push({ label: "TODAY", items: todayItems });
+                if (yesterdayItems.length) groups.push({ label: "YESTERDAY", items: yesterdayItems });
+                if (olderItems.length) groups.push({ label: "EARLIER", items: olderItems });
+                if (groups.length === 0) {
+                  return (
+                    <div style={{ color: "var(--text-muted)", marginTop: 32, fontSize: 14 }}>
+                      No conversations yet.
+                    </div>
+                  );
+                }
+                return groups.map((group) => (
+                  <div key={group.label}>
+                    <div className="history-date-label">{group.label}</div>
+                    {group.items.map((c) => (
+                      <div
+                        key={c.id}
+                        className="history-list-row"
+                        onClick={() => {
+                          selectConversation(c.id);
+                          setNavTab("chat");
+                        }}
+                      >
+                        <div className="history-list-row-body">
+                          <div className="history-list-row-title">{c.title || "New Chat"}</div>
+                          <div className="history-list-row-meta">
+                            {new Date(c.updated_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                            {c.message_count ? ` · ${c.message_count} messages` : ""}
+                          </div>
+                        </div>
+                        <button
+                          className="msg-action-pill"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            deleteConversation(c.id);
+                          }}
+                          title="Delete chat"
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ));
+              })()}
+            </div>
+          ) : navTab === "files" ? (
+            <div className="history-view">
+              <h1 className="history-title">YOUR DOCUMENTS</h1>
+              <p className="welcome-subtitle" style={{ marginBottom: 0 }}>
+                Files you&apos;ve uploaded and shared in your chats.
+              </p>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 16 }}>
+                <input
+                  type="text"
+                  className="history-search"
+                  style={{ marginBottom: 0, flex: 1 }}
+                  placeholder="Search documents"
+                  value={historySearch}
+                  onChange={(e) => setHistorySearch(e.target.value)}
+                />
+                <button
+                  className="nav-seg-btn active"
+                  style={{ height: 40, padding: "0 18px", fontSize: 13, whiteSpace: "nowrap" }}
+                  onClick={() => (document.querySelector('input[type="file"]') as HTMLInputElement)?.click()}
+                >
+                  Upload
                 </button>
               </div>
+              {(() => {
+                const filtered = mediaFiles.filter((f) =>
+                  (f.display_filename || f.filename || "")
+                    .toLowerCase()
+                    .includes(historySearch.toLowerCase())
+                );
+                if (filtered.length === 0) {
+                  return (
+                    <div style={{ color: "var(--text-muted)", marginTop: 32, fontSize: 14 }}>
+                      No documents yet. Upload a file to get started.
+                    </div>
+                  );
+                }
+                return (
+                  <div className="doc-grid">
+                    {filtered.map((f) => {
+                      const name = f.display_filename || f.filename || "";
+                      const ext = name.split(".").pop()?.toLowerCase() || "";
+                      const badgeClass =
+                        ext === "pdf" ? "doc-type-badge pdf" :
+                        ext === "md" ? "doc-type-badge md" :
+                        ["doc", "docx"].includes(ext) ? "doc-type-badge doc" :
+                        "doc-type-badge other";
+                      return (
+                        <div
+                          key={f.id || f.document_id}
+                          className="doc-card"
+                          onClick={() =>
+                            setPreviewDoc({
+                              id: f.id || f.document_id,
+                              filename: name,
+                            })
+                          }
+                        >
+                          <div className="doc-card-header">
+                            <FileText size={20} />
+                            <span className={badgeClass}>{ext.toUpperCase() || "FILE"}</span>
+                          </div>
+                          <div className="doc-card-name">{name}</div>
+                          <div className="doc-card-meta">
+                            {f.created_at ? new Date(f.created_at).toLocaleDateString() : ""}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
             </div>
           ) : (
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: "var(--text-muted)" }}>
-                <User size={16} />
-                <span>Guest</span>
-              </div>
-              <button
-                className="signin-btn-top"
-                onClick={() => {
-                  setAuthMode("signin");
-                  setShowAuthModal(true);
-                }}
-              >
-                Sign In
-              </button>
-            </div>
-          )}
-        </div>
-      </aside>
-
-      {/* ====================================================================
-          MAIN CHAT AREA
-          ==================================================================== */}
-      <main className="foxy-main">
-        {/* Top Navbar */}
-        <header className="foxy-topbar">
-          <div className="foxy-topbar-left">
-            {!sidebarOpen && (
-              <button
-                onClick={() => setSidebarOpen(true)}
-                className="brand-badge"
-                title="Expand sidebar"
-              >
-                <FoxMascot size={26} animate={false} />
-                <span>
-                  Foxy <span className="accent">AI</span>
-                </span>
-              </button>
-            )}
-            <span style={{ fontSize: 14, fontWeight: 600 }}>
-              {activeConvId
-                ? conversations.find((c) => c.id === activeConvId)?.title || "Foxy Chat"
-                : "Foxy Chat"}
-            </span>
-          </div>
-
-          <div className="foxy-topbar-right">
-            <div
-              className="plugin-tag"
-              style={{ cursor: "default", padding: "4px 10px" }}
-              title="Active context window token capacity"
-            >
-              <span>Context: {contextWindowTokens.toLocaleString()} tok</span>
-            </div>
-
-            <label
-              className="plugin-tag"
-              style={{ padding: "4px 10px", gap: 6 }}
-              title="Sampling temperature (0.0 precise – 1.5 creative)"
-            >
-              <span>Temp: {temperature.toFixed(1)}</span>
-              <input
-                type="range"
-                min={0}
-                max={1.5}
-                step={0.1}
-                value={temperature}
-                onChange={(e) => setTemperature(parseFloat(e.target.value))}
-                style={{ width: 64, accentColor: "var(--fox-primary)" }}
-              />
-            </label>
-
-            {webSearchEnabled && (
-              <div className="web-search-indicator-pill">
-                <Globe size={13} />
-                <span>Web Search Active</span>
-              </div>
-            )}
-
-            {currentUser?.role === "admin" && (
-              <button onClick={handleOpenAdmin} className="admin-nav-pill">
-                <Sliders size={14} />
-                <span>Admin Panel</span>
-              </button>
-            )}
-          </div>
-        </header>
+            <>
 
         {/* Clean Message Canvas */}
         <div className="messages-scroll-area">
@@ -1406,7 +1429,11 @@ export function App() {
                       </div>
                     )}
 
-                    <div style={{ whiteSpace: "pre-wrap" }}>{m.content}</div>
+                    {m.role === "assistant" ? (
+                      <MarkdownMessage content={m.content} />
+                    ) : (
+                      <div style={{ whiteSpace: "pre-wrap" }}>{m.content}</div>
+                    )}
 
                     {/* Citations Tray */}
                     {m.citations && m.citations.length > 0 && (
@@ -1834,7 +1861,10 @@ export function App() {
             e.target.value = "";
           }}
         />
-      </main>
+            </>
+          )}
+        </main>
+      </div>
 
       {/* ====================================================================
           RIGHT-SIDE SPLIT-PANE DOCUMENT / PDF PREVIEW PANEL
