@@ -1559,6 +1559,36 @@ def create_app(vector_store: Optional[QdrantVectorStore] = None) -> FastAPI:
         user = repo.get_user_by_id(user_id)
         return {"status": "role_updated", "user": user}
 
+    @app.get("/api/memory/profile")
+    def get_memory_profile(
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        user_id = current_user.get("id") or "default_user"
+        mem = unified_chat_service.long_term_memory.get_user_memory(user_id)
+        if not mem["preferred_name"]:
+            mem["preferred_name"] = current_user.get("name") or ""
+        return mem
+
+    @app.post("/api/memory/profile")
+    def save_memory_profile(
+        payload: dict,
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        user_id = current_user.get("id") or "default_user"
+        preferred_name = str(payload.get("preferred_name", "")).strip()
+        return unified_chat_service.long_term_memory.set_preferred_name(user_id, preferred_name)
+
+    @app.post("/api/memory/feedback")
+    def record_memory_feedback(
+        payload: dict,
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        user_id = current_user.get("id") or "default_user"
+        style = str(payload.get("style", "concise"))
+        reward = float(payload.get("reward", 1.0))
+        q_val = unified_chat_service.long_term_memory.record_feedback(user_id, style=style, reward=reward)
+        return {"status": "ok", "style": style, "q_value": q_val}
+
     # -------------------------------------------------------------------------
     # Frontend Static Files Mount & SPA Routing
     # -------------------------------------------------------------------------

@@ -12,6 +12,7 @@ import anyio
 
 from nexusai.cache.response_cache import get_cache
 from nexusai.chat.memory import TokenBudgetMemory
+from nexusai.chat.long_term_memory import LongTermMemoryStore
 from nexusai.config import get_settings
 from nexusai.db.repository import get_repository
 from nexusai.models.providers import ModelGateway
@@ -29,6 +30,8 @@ from nexusai.tools.csv_analysis import CSVAnalysisTool
 from nexusai.tools.document_search import DocumentSearchTool
 from nexusai.tools.registry import ToolRegistry
 from nexusai.tools.web_fetch import WebFetchTool
+from datetime import datetime
+from nexusai.agents.web_research import WebResearchAgent
 from nexusai.tools.web_search import WebSearchTool
 
 logger = logging.getLogger(__name__)
@@ -69,6 +72,8 @@ class UnifiedChatService:
         self.repo = get_repository()
         self.cache = get_cache()
         self.memory = TokenBudgetMemory()
+        self.long_term_memory = LongTermMemoryStore()
+        self.web_research_agent = WebResearchAgent()
 
         vstore = QdrantVectorStore()
         self.retriever = retriever or HybridRetriever(vector_store=vstore)
@@ -92,6 +97,35 @@ class UnifiedChatService:
     def format_untrusted_data(self, content: str, source: str, identifier: Optional[str] = None) -> str:
         """Encapsulate external content in untrusted data boundaries for prompt defense."""
         return wrap_untrusted_data(content, source=source, identifier=identifier)
+
+    @staticmethod
+    def _scope_document_ids(
+        query: str,
+        attachments: Optional[List[Dict[str, Any]]],
+        authorized_doc_ids: List[str],
+    ) -> List[str]:
+        """Scope retrieval to current attachments unless the user explicitly asks for older/uploaded files."""
+        q_lower = query.lower()
+        wants_older_files = bool(
+            re.search(
+                r"\b(previous|older|earlier|past|uploaded|all)\s+(file|files|doc|docs|document|documents|upload|uploads|history)\b"
+                r"|\b(from|in|check)\s+(my\s+)?(previous|older|earlier|uploaded)\b",
+                q_lower,
+            )
+        )
+        if wants_older_files:
+            return authorized_doc_ids
+
+        attached_ids = [
+            str(att.get("document_id") or att.get("id"))
+            for att in (attachments or [])
+            if att.get("document_id") or att.get("id")
+        ]
+        if attached_ids:
+            authorized_set = set(authorized_doc_ids)
+            return [doc_id for doc_id in attached_ids if not authorized_set or doc_id in authorized_set]
+
+        return []
 
     @staticmethod
     def _clean_source_name(metadata: Dict[str, Any]) -> str:
@@ -285,26 +319,22 @@ class UnifiedChatService:
                     query,
                 ).strip()
                 search_query = search_query or query
-                yield f"data: {json.dumps({'event': 'tool_start', 'tool': 'web_search', 'arguments': {'query': search_query}})}\n\n"
-                search_res = self.tool_registry.execute(ToolCall(name="web_search", arguments={"query": search_query}))
-                yield f"data: {json.dumps({'event': 'tool_done', 'tool': 'web_search', 'result': search_res.output if search_res.success else search_res.error})}\n\n"
-                if search_res.success and search_res.output:
-                    snippets = [
-                        f"[Web Source {idx}] {item['title']}\nURL: {item['url']}\nSnippet: {item['snippet']}"
-                        for idx, item in enumerate(search_res.output[:5], start=1)
-                    ]
-                    context_blocks.append(
-                        self.format_untrusted_data(
-                            "\n\n".join(snippets),
-                            source="web_search",
-                            identifier=search_query,
-                        )
+                if re.fullmatch(r"(?:search\s+it(?:\s+for\s+me)?|look\s+it\s+up|find\s+it|search\s+again)[.!?]*", query.strip(), re.IGNORECASE):
+                    prev_user = next(
+                        (m["content"] for m in reversed(recent_messages[:-1]) if m.get("role") == "user"),
+                        "",
                     )
+                    if prev_user:
+                        search_query = prev_user
+                yield f"data: {json.dumps({'event': 'tool_start', 'tool': 'web_search', 'arguments': {'query': search_query}})}\n\n"
+                research_res = self.web_research_agent.research(search_query, max_results=5, scrape_top_k=3)
+                yield f"data: {json.dumps({'event': 'tool_done', 'tool': 'web_search', 'result': research_res.get('results', [])})}\n\n"
+                if research_res.get("results"):
+                    context_blocks.append(research_res["context_block"])
                 else:
-                    err_note = search_res.error or "No live search results were returned."
                     context_blocks.append(
                         self.format_untrusted_data(
-                            f"Live web search for '{search_query}' returned no results ({err_note}). Answer without fabricating web search results or URLs.",
+                            f"Live web search for '{search_query}' returned no results. Answer without fabricating web search results or URLs.",
                             source="web_search_empty",
                             identifier=search_query,
                         )
@@ -317,7 +347,7 @@ class UnifiedChatService:
             if allow_global_retrieval and self.settings.environment != "production":
                 doc_filter_ids = authorized_doc_ids if authorized_doc_ids else None
             else:
-                doc_filter_ids = authorized_doc_ids
+                doc_filter_ids = self._scope_document_ids(query, attachments, authorized_doc_ids)
 
             if doc_filter_ids is not None and len(doc_filter_ids) == 0:
                 ranked = []
@@ -353,9 +383,27 @@ class UnifiedChatService:
                     context_blocks.append("Document Evidence Context:\n" + "\n\n".join(doc_blocks))
 
         full_context_str = "\n\n".join(context_blocks)
+        prev_assistant = next(
+            (m["content"] for m in reversed(recent_messages[:-1]) if m.get("role") == "assistant"),
+            "",
+        )
+        self.long_term_memory.extract_and_save(user_id, query, previous_assistant_msg=prev_assistant)
+        user_record = self.repo.get_user_by_id(user_id) if hasattr(self.repo, "get_user_by_id") else None
+        fallback_name = (user_record or {}).get("name") or ""
+        ltm_prompt = self.long_term_memory.build_memory_prompt(user_id, fallback_name=fallback_name)
         system_content = UNIFIED_SYSTEM_PROMPT.format(
             context_block=f"Retrieved Evidence:\n{full_context_str}" if full_context_str else ""
         )
+        job_fit_instruction = (
+            "When the user shares a job/internship link or asks about a role, automatically cross-reference "
+            "their uploaded resume/documents and long-term memory facts (skills, projects, education, graduation year) "
+            "to provide: (1) Skill vs. Requirement table, (2) Your Experience vs. Relevance table, "
+            "(3) Areas to strengthen, (4) Eligibility check (e.g. graduation year vs. full-time), and "
+            "(5) Next-step prep options (ATS resume, cover letter, or interview prep)."
+        )
+        system_content = f"Today's real-time date is {datetime.now().strftime('%Y-%m-%d')}.\n{job_fit_instruction}\n\n{system_content}"
+        if ltm_prompt:
+            system_content = f"{system_content}\n\n{ltm_prompt}"
 
         # Assemble messages using token-budget conversational memory
         history_msgs = []

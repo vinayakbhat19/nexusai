@@ -10,9 +10,41 @@ CONVERSATIONAL_FILLERS = [
     r"^(?:what\s+is\s+the\s+difference\s+between\s+|compare\s+|differences\s+between\s+)",
 ]
 
+PHONETIC_TERM_MAP = {
+    r"\blang\s*line\b": "LangChain",
+    r"\blang\s*chain\b": "LangChain",
+    r"\blang\s*graph\b": "LangGraph",
+    r"\bquadrant\b": "Qdrant",
+    r"\bfast\s*api\b": "FastAPI",
+    r"\bpost\s*gress\b": "PostgreSQL",
+}
+
+AMBIGUOUS_TERM_MAP = {
+    "langline": ["LangChain", "LangGraph"],
+    "lang": ["LangChain", "LangGraph"],
+    "quadrant": ["Qdrant", "quadrant"],
+}
+
 
 class QueryRewriter:
     """Pre-processes and expands queries to improve dense and keyword retrieval recall."""
+
+    @staticmethod
+    def normalize_terms(query: str) -> str:
+        """Normalize common speech-to-text and phonetic misspellings."""
+        normalized = query
+        for pat, replacement in PHONETIC_TERM_MAP.items():
+            normalized = re.sub(pat, replacement, normalized, flags=re.IGNORECASE)
+        return normalized
+
+    @staticmethod
+    def detect_ambiguity(query: str) -> List[str]:
+        """Return candidate terms when a query contains a known ambiguous/misheard token."""
+        lower = query.lower()
+        for token, candidates in AMBIGUOUS_TERM_MAP.items():
+            if re.search(rf"\b{re.escape(token)}\b", lower):
+                return list(candidates)
+        return []
 
     @staticmethod
     def clean_conversational_query(query: str) -> str:
@@ -51,8 +83,12 @@ class QueryRewriter:
     @classmethod
     def rewrite(cls, query: str) -> List[str]:
         """Generate a focused list of query variants for multi-query retrieval."""
-        cleaned = cls.clean_conversational_query(query)
+        normalized = cls.normalize_terms(query)
+        cleaned = cls.clean_conversational_query(normalized)
         variants: List[str] = [query]
+
+        if normalized and normalized.lower() != query.lower():
+            variants.append(normalized)
 
         if cleaned and cleaned.lower() != query.lower():
             variants.append(cleaned)

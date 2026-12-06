@@ -1,5 +1,19 @@
 import React, { useState, useEffect, useRef } from "react";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { BlobBackground } from "./components/VapourPrimitives";
+import {
+  FoxyLogoMark,
+  VapourIntro,
+  VapourWelcome,
+  VapourSignUp,
+  VapourSignIn,
+  VapourOtp,
+  VapourSettings,
+  AccountPages,
+  VapourDark,
+  VapourAdmin,
+  VapourEval,
+} from "./pages/VapourPages";
 import {
   MessageSquare,
   Plus,
@@ -190,11 +204,85 @@ export function App() {
   const [activeConvId, setActiveConvId] = useState<string>("");
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [navTab, setNavTab] = useState<"chat" | "history" | "files">("chat");
+  const [navTab, setNavTab] = useState<"chat" | "history" | "files" | "settings">(() => {
+    const p = window.location.pathname;
+    if (p === "/history") return "history";
+    if (p === "/documents") return "files";
+    if (p === "/settings") return "settings";
+    return "chat";
+  });
+  const [currentPath, setCurrentPath] = useState<string>(() => window.location.pathname || "/");
+  const [darkOverlayOpen, setDarkOverlayOpen] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState<{
+    type: "conversation" | "document";
+    id: string;
+    title: string;
+  } | null>(null);
+  const [introSeen, setIntroSeen] = useState(() => sessionStorage.getItem("foxy_intro_seen") === "true");
+  const getCookie = (name: string) => {
+    const match = document.cookie.match(new RegExp(`(^| )${name}=([^;]+)`));
+    return match ? decodeURIComponent(match[2]) : null;
+  };
+  const setCookie = (name: string, value: string, days = 30) => {
+    const expires = new Date(Date.now() + days * 864e5).toUTCString();
+    document.cookie = `${name}=${encodeURIComponent(value)}; expires=${expires}; path=/; SameSite=Lax`;
+  };
+
+  const [cookieConsent, setCookieConsent] = useState<string | null>(() => getCookie("foxy_cookie_consent"));
+  const [guestMsgsUsed, setGuestMsgsUsed] = useState<number>(() => {
+    const fromCookie = parseInt(getCookie("foxy_guest_msgs") || "", 10);
+    const fromStorage = parseInt(localStorage.getItem("foxy_guest_msgs") || "0", 10);
+    return Number.isFinite(fromCookie) ? fromCookie : fromStorage || 0;
+  });
+
+  useEffect(() => {
+    const savedSize = localStorage.getItem("foxy_text_size") || "default";
+    document.documentElement.setAttribute("data-text-size", savedSize);
+  }, []);
+
+  const navigate = (path: string) => {
+    if (window.location.pathname !== path) {
+      window.history.pushState({}, "", path);
+    }
+    setCurrentPath(path);
+    if (path === "/chat" || path.startsWith("/chat/")) setNavTab("chat");
+    else if (path === "/history") setNavTab("history");
+    else if (path === "/documents") setNavTab("files");
+    else if (path === "/settings") setNavTab("settings");
+  };
+
+  useEffect(() => {
+    const onPop = () => setCurrentPath(window.location.pathname || "/");
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  // Auth guard rules: logged-in users skip guest-only pages; guests CAN use /chat freely
+  useEffect(() => {
+    const hasToken =
+      !!localStorage.getItem("foxy_auth_token") ||
+      !!sessionStorage.getItem("foxy_auth_token") ||
+      !!getAuthToken();
+    const isLoggedIn = hasToken || !!currentUser;
+
+    const guestOnly = ["/", "/signup", "/login", "/verify"];
+
+    if (isLoggedIn && guestOnly.includes(currentPath)) {
+      navigate("/chat");
+      return;
+    }
+    if (currentPath.startsWith("/asta/admin/new") && (!isLoggedIn || (currentUser && currentUser.role !== "admin"))) {
+      navigate(isLoggedIn ? "/chat" : "/login");
+      return;
+    }
+    if (currentPath === "/admin" || currentPath.startsWith("/admin/")) {
+      navigate("/chat");
+    }
+  }, [currentPath, currentUser]);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [historySearch, setHistorySearch] = useState("");
   const [themeMode, setThemeMode] = useState<"light" | "dark" | "auto">(() => {
-    return (localStorage.getItem("foxy_theme") as "light" | "dark" | "auto") || "dark";
+    return (localStorage.getItem("foxy_theme") as "light" | "dark" | "auto") || "light";
   });
 
   useEffect(() => {
@@ -250,6 +338,35 @@ export function App() {
   const speechRecRef = useRef<any>(null);
   const speechTranscriptRef = useRef<string>("");
   const voiceBasePromptRef = useRef<string>("");
+  const userEditedDuringVoiceRef = useRef<boolean>(false);
+  const [clarifyBar, setClarifyBar] = useState<{ token: string; options: string[] } | null>(null);
+  const [showScrollDown, setShowScrollDown] = useState(false);
+  const [feedbackByMsg, setFeedbackByMsg] = useState<Record<string, "up" | "down">>({});
+  const [preferredName, setPreferredName] = useState<string>(() => localStorage.getItem("foxy_call_me") || "");
+  const scrollAreaRef = useRef<HTMLDivElement | null>(null);
+
+  const syncPreferredName = async () => {
+    const token = getAuthToken();
+    if (!token) return;
+    try {
+      const res = await fetch("/api/memory/profile", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.preferred_name) {
+          setPreferredName(data.preferred_name);
+          localStorage.setItem("foxy_call_me", data.preferred_name);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    if (currentUser) syncPreferredName();
+  }, [currentUser]);
   const skipVoiceOverwriteRef = useRef<boolean>(false);
 
   // Modals & Panels
@@ -459,6 +576,7 @@ export function App() {
     setStreamError(null);
     speechTranscriptRef.current = "";
     voiceBasePromptRef.current = inputPrompt.trim();
+    userEditedDuringVoiceRef.current = false;
     skipVoiceOverwriteRef.current = false;
     recordedChunksRef.current = [];
 
@@ -501,7 +619,7 @@ export function App() {
           rec.interimResults = true;
           rec.lang = "en-US";
           rec.onresult = (evt: any) => {
-            if (skipVoiceOverwriteRef.current) return;
+            if (skipVoiceOverwriteRef.current || userEditedDuringVoiceRef.current) return;
             let full = "";
             for (let i = 0; i < evt.results.length; i++) {
               full += evt.results[i][0].transcript + " ";
@@ -540,7 +658,7 @@ export function App() {
         const blob = new Blob(recordedChunksRef.current, { type: mimeType });
         cleanupVoiceResources();
 
-        if (skipVoiceOverwriteRef.current) {
+        if (skipVoiceOverwriteRef.current || userEditedDuringVoiceRef.current) {
           skipVoiceOverwriteRef.current = false;
           return;
         }
@@ -627,6 +745,32 @@ export function App() {
 
     if (isRecordingVoice) {
       stopVoiceRecording(true);
+    }
+
+    // Pre-generation clarification for ambiguous / misheard terms
+    if (customQuery === undefined && !clarifyBar) {
+      if (/\b(langline|lang\s+line)\b/i.test(trimmedInput)) {
+        setClarifyBar({ token: "langline", options: ["LangChain", "LangGraph"] });
+        return;
+      }
+      if (/\bquadrant\b/i.test(trimmedInput)) {
+        setClarifyBar({ token: "quadrant", options: ["Qdrant", "quadrant"] });
+        return;
+      }
+    }
+    setClarifyBar(null);
+
+    // Guest 5-message limit
+    if (!currentUser) {
+      if (guestMsgsUsed >= 5) {
+        setStreamError("You've reached the 5-chat guest limit. Sign in to continue.");
+        navigate("/login");
+        return;
+      }
+      const nextCount = guestMsgsUsed + 1;
+      setGuestMsgsUsed(nextCount);
+      localStorage.setItem("foxy_guest_msgs", String(nextCount));
+      setCookie("foxy_guest_msgs", String(nextCount));
     }
 
     const query =
@@ -909,210 +1053,136 @@ export function App() {
   };
 
   // ==========================================================================
-  // VIEW 1: ENTRANCE LANDING GATE ("GET STARTED")
+  // VAPOUR ROUTE PAGES (/intro, /, /signup, /login, /verify, /admin, /account)
   // ==========================================================================
-  if (!hasStarted) {
+  if (currentPath === "/intro") {
     return (
-      <div className="foxy-landing-container">
-        <div className="landing-card">
-          <div className="landing-mascot-box">
-            <FoxMascot size={120} animate={true} />
-          </div>
-          <h1 className="landing-brand-title">
-            Foxy <span className="fox-text">AI</span>
-          </h1>
-          <p className="landing-tagline">
-            Intelligent Study, Placement & Research Assistant
-          </p>
+      <VapourIntro
+        onDone={() => {
+          sessionStorage.setItem("foxy_intro_seen", "true");
+          setIntroSeen(true);
+          navigate("/");
+        }}
+      />
+    );
+  }
 
-          <button
-            className="landing-get-started-btn"
-            onClick={() => {
-              setHasStarted(true);
-              sessionStorage.setItem("foxy_started", "true");
-            }}
-          >
-            <span>Get Started</span>
-            <ArrowRight size={20} />
-          </button>
+  if (currentPath === "/asta/admin/new/eval") {
+    return <VapourEval onNavigate={navigate} />;
+  }
 
-          <div className="landing-auth-shortcuts">
-            <button
-              className="landing-google-btn"
-              onClick={handleGoogleSignInClick}
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24">
-                <path
-                  fill="#4285F4"
-                  d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                />
-                <path
-                  fill="#34A853"
-                  d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                />
-                <path
-                  fill="#FBBC05"
-                  d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"
-                />
-                <path
-                  fill="#EA4335"
-                  d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"
-                />
-              </svg>
-              <span>Continue with Google</span>
-            </button>
+  if (currentPath === "/asta/admin/new") {
+    return <VapourAdmin onNavigate={navigate} />;
+  }
 
-            <button
-              className="landing-email-btn"
-              onClick={() => {
-                setAuthMode("signin");
-                setShowAuthModal(true);
-              }}
-            >
-              <span>Sign In / Register</span>
-            </button>
-          </div>
-        </div>
+  if (currentPath === "/signup" && !currentUser) {
+    return (
+      <VapourSignUp
+        onNavigate={navigate}
+        loading={authLoading}
+        error={authError || null}
+        onSignUp={async (name, email, password) => {
+          setAuthError("");
+          setAuthLoading(true);
+          try {
+            await registerUser({ email, password, name: name || email.split("@")[0] });
+            setAuthEmail(email);
+            navigate("/verify");
+          } catch (err: any) {
+            setAuthError(err?.message || "Sign up failed");
+          } finally {
+            setAuthLoading(false);
+          }
+        }}
+      />
+    );
+  }
 
-        {/* Auth Modal Triggered from Landing */}
-        {showAuthModal && (
-          <div className="foxy-modal-backdrop" onClick={() => setShowAuthModal(false)}>
-            <div className="foxy-auth-modal" onClick={(e) => e.stopPropagation()}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <FoxMascot size={32} animate={false} />
-                  <h2 style={{ fontSize: 20, fontWeight: 700 }}>Foxy Chat AI</h2>
-                </div>
-                <button onClick={() => setShowAuthModal(false)}>
-                  <X size={20} />
-                </button>
-              </div>
+  if (currentPath === "/login" && !currentUser) {
+    return (
+      <VapourSignIn
+        onNavigate={navigate}
+        loading={authLoading}
+        error={authError || null}
+        onSignIn={async (email, password) => {
+          setAuthError("");
+          setAuthLoading(true);
+          try {
+            const res = await loginUser({ email, password });
+            setCurrentUser(res.user);
+            setHasStarted(true);
+            navigate("/chat");
+          } catch (err: any) {
+            setAuthError(err?.message || "Login failed");
+          } finally {
+            setAuthLoading(false);
+          }
+        }}
+      />
+    );
+  }
 
-              <div className="auth-tabs">
-                <button
-                  className={`auth-tab-btn ${authMode === "signin" ? "active" : ""}`}
-                  onClick={() => {
-                    setAuthMode("signin");
-                    setAuthError(null);
-                  }}
-                >
-                  Sign In
-                </button>
-                <button
-                  className={`auth-tab-btn ${authMode === "signup" ? "active" : ""}`}
-                  onClick={() => {
-                    setAuthMode("signup");
-                    setAuthError(null);
-                  }}
-                >
-                  Sign Up
-                </button>
-                <button
-                  className={`auth-tab-btn ${authMode === "otp" ? "active" : ""}`}
-                  onClick={() => {
-                    setAuthMode("otp");
-                    setAuthError(null);
-                  }}
-                >
-                  Email Code
-                </button>
-              </div>
+  if (currentPath === "/verify" && !currentUser) {
+    return (
+      <VapourOtp
+        email={authEmail}
+        onNavigate={navigate}
+        error={authError || null}
+        onVerify={async (code) => {
+          setAuthError("");
+          try {
+            const res = await verifyEmailOtp(authEmail, code);
+            setCurrentUser(res.user);
+            setHasStarted(true);
+            navigate("/chat");
+          } catch (err: any) {
+            setAuthError(err?.message || "Invalid verification code");
+          }
+        }}
+        onResend={async () => {
+          await sendEmailOtp(authEmail);
+        }}
+      />
+    );
+  }
 
-              <button
-                type="button"
-                className="google-auth-btn"
-                onClick={handleGoogleSignInClick}
-                disabled={authLoading}
-              >
-                <svg width="18" height="18" viewBox="0 0 24 24">
-                  <path
-                    fill="#4285F4"
-                    d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"
-                  />
-                  <path
-                    fill="#EA4335"
-                    d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"
-                  />
-                </svg>
-                <span>Continue with Google</span>
-              </button>
-
-              <div className="auth-divider">or with email</div>
-
-              <form onSubmit={handleAuthSubmit} className="auth-input-group">
-                {authMode === "signup" && (
-                  <input
-                    type="text"
-                    placeholder="Your Name"
-                    className="auth-input"
-                    value={authName}
-                    onChange={(e) => setAuthName(e.target.value)}
-                    required
-                  />
-                )}
-
-                <input
-                  type="email"
-                  placeholder="Email address"
-                  className="auth-input"
-                  value={authEmail}
-                  onChange={(e) => setAuthEmail(e.target.value)}
-                  required
-                />
-
-                {authMode !== "otp" ? (
-                  <input
-                    type="password"
-                    placeholder="Password"
-                    className="auth-input"
-                    value={authPassword}
-                    onChange={(e) => setAuthPassword(e.target.value)}
-                    required
-                  />
-                ) : (
-                  otpSent && (
-                    <input
-                      type="text"
-                      placeholder="Enter 6-digit verification code"
-                      className="auth-input"
-                      value={authOtpCode}
-                      onChange={(e) => setAuthOtpCode(e.target.value)}
-                      required
-                    />
-                  )
-                )}
-
-                {authError && (
-                  <div style={{ color: "var(--accent-rose)", fontSize: 13 }}>
-                    {authError}
-                  </div>
-                )}
-
-                <button type="submit" className="auth-submit-btn" disabled={authLoading}>
-                  {authLoading
-                    ? "Processing..."
-                    : authMode === "signup"
-                    ? "Create Account"
-                    : authMode === "signin"
-                    ? "Sign In"
-                    : otpSent
-                    ? "Verify & Sign In"
-                    : "Send Verification Code"}
-                </button>
-              </form>
-            </div>
-          </div>
-        )}
+  if (currentPath === "/account") {
+    if (!currentUser) {
+      navigate("/login");
+      return null;
+    }
+    return (
+      <div className="foxy-shell">
+        <BlobBackground />
+        <AccountPages
+          user={currentUser}
+          onBack={() => navigate("/chat")}
+          onNavigate={navigate}
+          onSignOut={() => {
+            logoutUser();
+            setCurrentUser(null);
+            navigate("/");
+          }}
+        />
       </div>
     );
+  }
+
+  // ==========================================================================
+  // VIEW 1: ENTRANCE LANDING GATE ("/")
+  // ==========================================================================
+  if (!currentUser && currentPath === "/") {
+    if (!introSeen) {
+      return (
+        <VapourIntro
+          onDone={() => {
+            sessionStorage.setItem("foxy_intro_seen", "true");
+            setIntroSeen(true);
+          }}
+        />
+      );
+    }
+    return <VapourWelcome onNavigate={navigate} />;
   }
 
   // ==========================================================================
@@ -1120,39 +1190,163 @@ export function App() {
   // ==========================================================================
   return (
     <div className="foxy-shell">
+      <div className="foxy-backdrop" aria-hidden="true">
+        <div className="blob b1" />
+        <div className="blob b2" />
+        <div className="blob b3" />
+        <div className="grain" />
+      </div>
+      {/* Delete Confirmation Modal */}
+      {confirmDelete && (
+        <div className="foxy-modal-backdrop" onClick={() => setConfirmDelete(null)}>
+          <div className="foxy-auth-modal auth-glass-card" onClick={(e) => e.stopPropagation()}>
+            <h2 style={{ fontFamily: "var(--font-display)", fontSize: 22, margin: 0 }}>
+              Do you want to delete?
+            </h2>
+            <p style={{ margin: 0, fontSize: 14, color: "var(--text-secondary)" }}>
+              Do you really want to delete &ldquo;{confirmDelete.title}&rdquo;? This will permanently
+              remove it from the database.
+            </p>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
+              <button
+                type="button"
+                className="nav-pill"
+                onClick={() => setConfirmDelete(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="vapour-btn-dark"
+                style={{ height: 40, padding: "0 20px", fontSize: 13.5, background: "var(--score-low)", color: "#fff" }}
+                onClick={async () => {
+                  const target = confirmDelete;
+                  setConfirmDelete(null);
+                  try {
+                    if (target.type === "conversation") {
+                      await deleteConversation(target.id);
+                      setConversations((prev) => prev.filter((item) => item.id !== target.id));
+                      if (activeConvId === target.id) {
+                        setActiveConvId("");
+                        setMessages([]);
+                      }
+                    } else {
+                      await deleteDocument(target.id);
+                      setMediaFiles((prev) => prev.filter((item) => item.id !== target.id));
+                    }
+                  } catch (err) {
+                    console.error("Failed to delete item", err);
+                  }
+                }}
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Cookie Consent Banner */}
+      {!cookieConsent && (
+        <div className="cookie-banner" role="dialog" aria-label="Cookie consent">
+          <div style={{ fontSize: 13.5, color: "var(--text-primary)" }}>
+            We use essential cookies to track your 5 free guest chats and save your text-size &amp; theme preferences.
+          </div>
+          <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="nav-pill"
+              onClick={() => {
+                setCookie("foxy_cookie_consent", "declined");
+                setCookieConsent("declined");
+              }}
+            >
+              Decline
+            </button>
+            <button
+              type="button"
+              className="vapour-btn-dark"
+              style={{ height: 38, padding: "0 18px", fontSize: 13 }}
+              onClick={() => {
+                setCookie("foxy_cookie_consent", "accepted");
+                setCookieConsent("accepted");
+              }}
+            >
+              Accept cookies
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Floating Top Pill Bar */}
+      <VapourDark
+        open={darkOverlayOpen}
+        onClose={() => setDarkOverlayOpen(false)}
+        onNavigate={navigate}
+        onToggleTheme={() => setThemeMode(themeMode === "dark" ? "light" : "dark")}
+        themeMode={themeMode}
+        isAdmin={currentUser?.role === "admin"}
+        onSignOut={() => {
+          logoutUser();
+          setCurrentUser(null);
+          navigate("/");
+        }}
+      />
       <header className="foxy-floating-nav">
-        <button
-          onClick={() => {
-            setNavTab("chat");
-            setActiveConvId("");
-            setMessages([]);
-          }}
-          className="nav-pill"
-          title="New Chat"
-        >
-          <FoxMascot size={22} animate={false} />
-          <span>Foxy AI</span>
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <button
+            onClick={() => {
+              navigate("/chat");
+              setActiveConvId("");
+              setMessages([]);
+            }}
+            className="nav-pill"
+            title="Foxy AI"
+          >
+            <FoxyLogoMark size={22} />
+            <span>Foxy AI</span>
+          </button>
+          <button
+            type="button"
+            className="nav-pill"
+            onClick={() => {
+              setActiveConvId("");
+              setMessages([]);
+              setInputPrompt("");
+              syncPreferredName();
+              navigate("/chat");
+            }}
+            title="Start a new chat (saves current chat to History)"
+          >
+            <Plus size={15} />
+            <span>New Chat</span>
+          </button>
+        </div>
 
         <nav className="nav-segmented" aria-label="Primary">
           <button
             className={`nav-seg-btn ${navTab === "chat" ? "active" : ""}`}
-            onClick={() => setNavTab("chat")}
+            onClick={() => navigate("/chat")}
           >
             Chat
           </button>
           <button
             className={`nav-seg-btn ${navTab === "history" ? "active" : ""}`}
-            onClick={() => setNavTab("history")}
+            onClick={() => navigate("/history")}
           >
             History
           </button>
           <button
             className={`nav-seg-btn ${navTab === "files" ? "active" : ""}`}
-            onClick={() => setNavTab("files")}
+            onClick={() => navigate("/documents")}
           >
             Documents
+          </button>
+          <button
+            className={`nav-seg-btn ${navTab === "settings" ? "active" : ""}`}
+            onClick={() => navigate("/settings")}
+          >
+            Settings
           </button>
         </nav>
 
@@ -1161,7 +1355,8 @@ export function App() {
             <>
               <button
                 className="nav-pill"
-                onClick={() => setUserMenuOpen((v) => !v)}
+                onClick={() => navigate("/account")}
+                aria-label="My Account"
               >
                 <span>{currentUser.name || currentUser.email}</span>
                 <span className="avatar-dot">
@@ -1218,10 +1413,7 @@ export function App() {
           ) : (
             <button
               className="nav-pill"
-              onClick={() => {
-                setAuthMode("signin");
-                setShowAuthModal(true);
-              }}
+              onClick={() => navigate("/login")}
             >
               Sign in
             </button>
@@ -1292,7 +1484,11 @@ export function App() {
                           className="msg-action-pill"
                           onClick={(e) => {
                             e.stopPropagation();
-                            deleteConversation(c.id);
+                            setConfirmDelete({
+                              type: "conversation",
+                              id: c.id,
+                              title: c.title || "New Chat",
+                            });
                           }}
                           title="Delete chat"
                         >
@@ -1304,6 +1500,16 @@ export function App() {
                 ));
               })()}
             </div>
+          ) : navTab === "settings" ? (
+            <VapourSettings
+              onBack={() => navigate("/chat")}
+              themeMode={themeMode}
+              onToggleTheme={() => setThemeMode(themeMode === "dark" ? "light" : "dark")}
+              isLoggedIn={!!currentUser}
+              isAdmin={currentUser?.role === "admin"}
+              onNavigate={navigate}
+              user={currentUser}
+            />
           ) : navTab === "files" ? (
             <div className="history-view">
               <h1 className="history-title">YOUR DOCUMENTS</h1>
@@ -1380,22 +1586,62 @@ export function App() {
             <>
 
         {/* Clean Message Canvas */}
-        <div className="messages-scroll-area">
+        <div
+          className="messages-scroll-area"
+          ref={scrollAreaRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            setShowScrollDown(el.scrollHeight - el.scrollTop - el.clientHeight > 120);
+          }}
+        >
           {messages.length === 0 && !streamBuffer ? (
-            <div className="foxy-clean-welcome">
-              <FoxMascot size={78} animate={true} />
-              <h2 className="welcome-prompt-heading">How can Foxy help you today?</h2>
+            <div className="welcome-hero">
+              <div className="welcome-kicker">
+                {currentUser
+                  ? `HEY ${(preferredName || localStorage.getItem("foxy_call_me") || currentUser.name || currentUser.email.split("@")[0]).toUpperCase()}`
+                  : "FOXY AI"}
+              </div>
+              <h1 className="welcome-title">
+                {currentUser
+                  ? `Hey ${preferredName || localStorage.getItem("foxy_call_me") || currentUser.name || currentUser.email.split("@")[0]}, what's up?`
+                  : "ASK ME ANYTHING"}
+              </h1>
+              <p className="welcome-subtitle">
+                {currentUser
+                  ? "What's on your mind? Can we chat? I'll answer from what I know, search the web, and read anything you hand me."
+                  : "I'll answer from what I know, search the web when it needs to be current, and read anything you hand me."}
+              </p>
+              <div className="suggestion-pills">
+                {[
+                  "Explain something tricky",
+                  "Look something up for me",
+                  "Help me write something",
+                  "Go through a file with me",
+                ].map((prompt) => (
+                  <button
+                    key={prompt}
+                    className="suggestion-pill"
+                    onClick={() => setInputPrompt(prompt)}
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
             </div>
           ) : (
-            <div className="messages-list">
+            <div className="chat-stream">
+              <div className="chat-time-divider">
+                Today {new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+              </div>
               {messages.map((m) => (
-                <div key={m.id} className={`message-row ${m.role}`}>
+                <div key={m.id} className={`msg-row ${m.role}`}>
                   {m.role === "assistant" && (
                     <div className="msg-avatar fox">
-                      <FoxMascot size={26} animate={false} />
+                      <FoxyLogoMark size={26} />
                     </div>
                   )}
-                  <div className="msg-bubble">
+                  <div className={`msg-content-col ${m.role}`}>
+                    <div className={m.role === "user" ? "user-pill-bubble" : "assistant-editorial"}>
                     {m.attachments && m.attachments.length > 0 && (
                       <div className="message-attachments-tray">
                         {m.attachments.map((att, idx) => {
@@ -1409,20 +1655,27 @@ export function App() {
                               )
                           );
                           return (
-                            <div key={idx} className="chat-doc-tag">
-                              <FileText size={13} color="var(--fox-primary)" />
-                              <span className="chat-doc-tag-name">{att.filename}</span>
-                              {canPreview && (
-                                <button
-                                  type="button"
-                                  className="chat-doc-preview-btn"
-                                  onClick={() => openAttachmentPreview(att)}
-                                  title="Open document preview on right panel"
-                                >
-                                  <Eye size={12} />
-                                  <span>Preview</span>
-                                </button>
-                              )}
+                            <div
+                              key={idx}
+                              className="chat-doc-card"
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => canPreview && openAttachmentPreview(att)}
+                              onKeyDown={(e) => {
+                                if ((e.key === "Enter" || e.key === " ") && canPreview) {
+                                  e.preventDefault();
+                                  openAttachmentPreview(att);
+                                }
+                              }}
+                              title={canPreview ? "Click to preview document" : att.filename}
+                            >
+                              <div className="composer-doc-icon">
+                                <FileText size={18} />
+                              </div>
+                              <div className="composer-doc-meta">
+                                <span className="composer-doc-name">{att.filename}</span>
+                                <span className="composer-doc-sub">Document</span>
+                              </div>
                             </div>
                           );
                         })}
@@ -1437,11 +1690,11 @@ export function App() {
 
                     {/* Citations Tray */}
                     {m.citations && m.citations.length > 0 && (
-                      <div className="citation-tray">
+                      <div className="sources-section">
                         {m.citations.map((c, i) => (
                           <div
                             key={i}
-                            className="citation-pill"
+                            className="source-card"
                             title={c.snippet}
                             onClick={() => {
                               const match = mediaFiles.find(
@@ -1468,22 +1721,69 @@ export function App() {
                       </div>
                     )}
 
-                    {/* Per-message Copy & Retry Actions */}
+                    {/* Per-message Copy & Retry Actions (outside bubble) */}
+                    </div>
                     <div className="msg-actions-bar">
                       <button
                         type="button"
                         className={`msg-action-btn ${copiedMsgId === m.id ? "copied" : ""}`}
-                        onClick={() => handleCopyMessage(m.id, m.content)}
+                        onClick={() => {
+                          handleCopyMessage(m.id, m.content);
+                          if (m.role === "assistant") {
+                            fetch("/api/memory/feedback", {
+                              method: "POST",
+                              headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify({ style: "concise", reward: 1.0 }),
+                            }).catch(() => {});
+                          }
+                        }}
                         title="Copy text"
                       >
                         {copiedMsgId === m.id ? <Check size={12} /> : <Copy size={12} />}
                         <span>{copiedMsgId === m.id ? "Copied" : "Copy"}</span>
                       </button>
 
+                      {m.role === "assistant" && (
+                        <>
+                          <button
+                            type="button"
+                            className={`msg-action-btn ${feedbackByMsg[m.id] === "up" ? "copied" : ""}`}
+                            onClick={() => {
+                              setFeedbackByMsg((prev) => ({ ...prev, [m.id]: "up" }));
+                              fetch("/api/memory/feedback", {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({ style: "concise", reward: 1.0 }),
+                              }).catch(() => {});
+                            }}
+                            title="Helpful"
+                            aria-label="Helpful response"
+                          >
+                            <span>👍</span>
+                          </button>
+                          <button
+                            type="button"
+                            className={`msg-action-btn ${feedbackByMsg[m.id] === "down" ? "copied" : ""}`}
+                            onClick={() => {
+                              setFeedbackByMsg((prev) => ({ ...prev, [m.id]: "down" }));
+                              fetch("/api/memory/feedback", {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({ style: "concise", reward: -0.5 }),
+                              }).catch(() => {});
+                            }}
+                            title="Not helpful"
+                            aria-label="Not helpful response"
+                          >
+                            <span>👎</span>
+                          </button>
+                        </>
+                      )}
+
                       {m.role === "user" && (
                         <button
                           type="button"
-                          className="msg-action-btn"
+                          className="msg-action-pill"
                           disabled={isStreaming || isUploadingFile}
                           onClick={() =>
                             handleSendMessage(
@@ -1505,11 +1805,8 @@ export function App() {
 
               {/* In-Flight Streaming Message */}
               {isStreaming && (
-                <div className="message-row assistant">
-                  <div className="msg-avatar fox">
-                    <FoxMascot size={26} animate={true} />
-                  </div>
-                  <div className="msg-bubble">
+                <div className="msg-row assistant">
+                  <div className="assistant-editorial">
                     <div style={{ whiteSpace: "pre-wrap" }}>
                       {streamBuffer || (
                         <span style={{ color: "var(--text-muted)" }}>
@@ -1519,9 +1816,9 @@ export function App() {
                     </div>
 
                     {streamCitations.length > 0 && (
-                      <div className="citation-tray">
+                      <div className="sources-section">
                         {streamCitations.map((c, i) => (
-                          <div key={i} className="citation-pill" title={c.snippet}>
+                          <div key={i} className="source-card" title={c.snippet}>
                             <FileText size={12} />
                             <span>{c.source}</span>
                           </div>
@@ -1561,6 +1858,12 @@ export function App() {
                 </div>
               )}
 
+              {messages.length > 0 && !isStreaming && (
+                <div className="chat-end-disclaimer">
+                  Foxy AI can make mistakes. Please verify important info.
+                </div>
+              )}
+
               <div ref={messagesEndRef} />
             </div>
           )}
@@ -1570,7 +1873,18 @@ export function App() {
             COMPOSER INPUT WITH "+" MENU AND VERIFICATION DISCLAIMER
             ==================================================================== */}
         <div className="composer-floating-wrap">
-          <div className="composer-card">
+          {showScrollDown && (
+            <button
+              type="button"
+              className="scroll-down-fab"
+              onClick={() => messagesEndRef.current?.scrollIntoView({ behavior: "smooth" })}
+              aria-label="Scroll to latest message"
+              title="Scroll to bottom"
+            >
+              <ChevronDown size={18} />
+            </button>
+          )}
+          <div className="composer-dock">
             {/* Document Upload Loading Indicator */}
             {isUploadingFile && (
               <div className="composer-upload-loader">
@@ -1597,35 +1911,94 @@ export function App() {
               </div>
             )}
 
-            {/* Attachment preview chips */}
+            {/* Attachment document boxes inside expandable composer */}
             {attachments.length > 0 && (
               <div className="composer-attachments-preview">
                 {attachments.map((att, i) => (
-                  <div key={i} className="attachment-chip">
-                    <Paperclip size={12} />
-                    <span>{att.filename}</span>
-                    {att.document_id && (
-                      <button
-                        type="button"
-                        className="chat-doc-preview-btn"
-                        onClick={() => openAttachmentPreview(att)}
-                        title="Preview document on right panel"
-                      >
-                        <Eye size={11} />
-                        <span>Preview</span>
-                      </button>
-                    )}
+                  <div
+                    key={i}
+                    className="composer-doc-box"
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => openAttachmentPreview(att)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        openAttachmentPreview(att);
+                      }
+                    }}
+                    title="Click to view document"
+                  >
+                    <div className="composer-doc-icon">
+                      <FileText size={18} />
+                    </div>
+                    <div className="composer-doc-meta">
+                      <span className="composer-doc-name">{att.filename}</span>
+                      <span className="composer-doc-sub">Click to open</span>
+                    </div>
                     <button
                       type="button"
-                      onClick={() =>
-                        setAttachments((prev) => prev.filter((_, idx) => idx !== i))
-                      }
+                      className="composer-doc-remove"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setAttachments((prev) => prev.filter((_, idx) => idx !== i));
+                      }}
                       title="Remove attachment"
+                      aria-label={`Remove ${att.filename}`}
                     >
-                      <X size={12} />
+                      <X size={13} />
                     </button>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {/* Ambiguous Term Clarification Bar */}
+            {clarifyBar && (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 8,
+                  padding: "8px 14px",
+                  marginBottom: 8,
+                  borderRadius: 16,
+                  background: "var(--surface-card)",
+                  border: "1px solid var(--accent-border)",
+                  fontSize: 13,
+                }}
+              >
+                <span>Did you mean:</span>
+                {clarifyBar.options.map((opt) => (
+                  <button
+                    key={opt}
+                    type="button"
+                    className="nav-pill"
+                    style={{ height: 30, padding: "0 12px", fontSize: 12.5 }}
+                    onClick={() => {
+                      const updated = inputPrompt.replace(
+                        new RegExp(`\\b${clarifyBar.token}\\b`, "gi"),
+                        opt
+                      );
+                      setInputPrompt(updated);
+                      setClarifyBar(null);
+                      handleSendMessage(updated);
+                    }}
+                  >
+                    {opt}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="msg-action-btn"
+                  onClick={() => {
+                    setClarifyBar(null);
+                    handleSendMessage(inputPrompt);
+                  }}
+                >
+                  Keep as typed
+                </button>
               </div>
             )}
 
@@ -1730,11 +2103,14 @@ export function App() {
               {/* Text Input (auto-expanding & accepts pasted files) */}
               <textarea
                 ref={composerTextareaRef}
-                className="composer-textarea"
+                className="composer-input"
                 rows={1}
                 placeholder="Ask Foxy anything, paste files/images, or use voice..."
                 value={inputPrompt}
-                onChange={(e) => setInputPrompt(e.target.value)}
+                onChange={(e) => {
+                  if (isRecordingVoice) userEditedDuringVoiceRef.current = true;
+                  setInputPrompt(e.target.value);
+                }}
                 onPaste={handleComposerPaste}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {
@@ -1798,10 +2174,21 @@ export function App() {
             </div>
           </div>
 
-          {/* AI Verification Disclaimer */}
-          <div className="composer-disclaimer-text">
-            Foxy AI can make mistakes. Please verify important info.
-          </div>
+          {/* Guest Counter (only for guests) */}
+          {!currentUser && (
+            <div className="composer-disclaimer-text">
+              <span>
+                {Math.max(0, 5 - guestMsgsUsed)} of 5 guest chats remaining ·{" "}
+                <button
+                  type="button"
+                  style={{ background: "none", border: "none", textDecoration: "underline", cursor: "pointer", padding: 0, font: "inherit" }}
+                  onClick={() => navigate("/login")}
+                >
+                  Sign in for more
+                </button>
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Hidden File Inputs */}
@@ -1870,11 +2257,26 @@ export function App() {
           RIGHT-SIDE SPLIT-PANE DOCUMENT / PDF PREVIEW PANEL
           ==================================================================== */}
       {previewDoc && (
-        <aside className="foxy-preview-pane" aria-label="Document Preview Panel">
+        <div className="foxy-modal-backdrop preview-overlay" onClick={() => setPreviewDoc(null)}>
+          <aside
+            className="foxy-preview-pane auth-glass-card"
+            aria-label="Document Preview Panel"
+            onClick={(e) => e.stopPropagation()}
+          >
           <div className="preview-modal-header">
+            <button
+              type="button"
+              onClick={() => setPreviewDoc(null)}
+              className="preview-close-button nav-pill"
+              title="Close preview"
+              aria-label="Close document preview"
+            >
+              <X size={16} />
+              <span>Close</span>
+            </button>
             <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
               <FileText size={18} color="var(--fox-primary)" style={{ flexShrink: 0 }} />
-              <div style={{ minWidth: 0 }}>
+              <div style={{ minWidth: 0, textAlign: "center" }}>
                 <div style={{ fontSize: 11, color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
                   Document Preview
                 </div>
@@ -1892,26 +2294,17 @@ export function App() {
                 </div>
               </div>
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-              <a
-                href={getDocumentViewUrl(previewDoc.id)}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="preview-tab-link"
-                title="Open file in a separate browser tab"
-              >
-                <ExternalLink size={14} />
-                <span>Open Raw</span>
-              </a>
-              <button
-                type="button"
-                onClick={() => setPreviewDoc(null)}
-                className="preview-close-button"
-                title="Close preview"
-              >
-                <X size={18} />
-              </button>
-            </div>
+            <a
+              href={getDocumentViewUrl(previewDoc.id)}
+              download={previewDoc.filename}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="preview-tab-link nav-pill"
+              title="Download document"
+            >
+              <ExternalLink size={14} />
+              <span>Download</span>
+            </a>
           </div>
 
           <div className="preview-modal-body">
@@ -1944,7 +2337,8 @@ export function App() {
               />
             )}
           </div>
-        </aside>
+          </aside>
+        </div>
       )}
 
       {/* ====================================================================
@@ -1955,7 +2349,7 @@ export function App() {
           <div className="foxy-auth-modal" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <FoxMascot size={32} animate={false} />
+                <FoxyLogoMark size={32} />
                 <h2 style={{ fontSize: 20, fontWeight: 700 }}>Foxy Chat AI</h2>
               </div>
               <button onClick={() => setShowAuthModal(false)}>
@@ -2095,7 +2489,7 @@ export function App() {
           <div className="foxy-admin-modal" onClick={(e) => e.stopPropagation()}>
             <div className="admin-header">
               <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <FoxMascot size={32} animate={false} />
+                <FoxyLogoMark size={32} />
                 <div>
                   <h2 style={{ fontSize: 18, fontWeight: 700 }}>Foxy Chat AI — System Administration</h2>
                   <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
