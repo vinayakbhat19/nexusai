@@ -48,6 +48,70 @@ class WebSearchTool(BaseTool):
             return []
 
         limit = min(max_results or self.default_max_results, 10)
+        import os
+
+        serper_key = os.getenv("SERPER_API_KEY", "").strip()
+        if serper_key:
+            try:
+                import httpx
+
+                serper_payload: Dict[str, Any] = {"q": clean_query, "num": limit}
+                if timelimit in ("d", "w", "m", "y"):
+                    serper_payload["tbs"] = f"qdr:{timelimit}"
+                resp = httpx.post(
+                    "https://google.serper.dev/search",
+                    headers={"X-API-KEY": serper_key, "Content-Type": "application/json"},
+                    json=serper_payload,
+                    timeout=10.0,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    serper_results: List[Dict[str, str]] = []
+                    for item in data.get("organic", [])[:limit]:
+                        serper_results.append(
+                            {
+                                "title": str(item.get("title", "")),
+                                "url": str(item.get("link", "")),
+                                "snippet": str(item.get("snippet", "")),
+                            }
+                        )
+                    if serper_results:
+                        return serper_results
+            except Exception as e:
+                logger.warning(f"Serper search failed for '{clean_query}': {e}")
+
+        tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
+        if tavily_key:
+            try:
+                import httpx
+
+                payload: Dict[str, Any] = {
+                    "api_key": tavily_key,
+                    "query": clean_query,
+                    "max_results": limit,
+                    "search_depth": "basic",
+                    "include_answer": False,
+                }
+                if timelimit in ("d", "w", "m", "y"):
+                    days_map = {"d": 1, "w": 7, "m": 30, "y": 365}
+                    payload["days"] = days_map[timelimit]
+                resp = httpx.post("https://api.tavily.com/search", json=payload, timeout=10.0)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    tavily_results: List[Dict[str, str]] = []
+                    for item in data.get("results", [])[:limit]:
+                        tavily_results.append(
+                            {
+                                "title": str(item.get("title", "")),
+                                "url": str(item.get("url", "")),
+                                "snippet": str(item.get("content", "")),
+                            }
+                        )
+                    if tavily_results:
+                        return tavily_results
+            except Exception as e:
+                logger.warning(f"Tavily search failed for '{clean_query}': {e}")
+
         try:
             from duckduckgo_search import DDGS
 

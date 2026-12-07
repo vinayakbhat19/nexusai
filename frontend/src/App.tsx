@@ -343,6 +343,7 @@ export function App() {
   const [showScrollDown, setShowScrollDown] = useState(false);
   const [feedbackByMsg, setFeedbackByMsg] = useState<Record<string, "up" | "down">>({});
   const [preferredName, setPreferredName] = useState<string>(() => localStorage.getItem("foxy_call_me") || "");
+  const [selectedModel, setSelectedModel] = useState<string>("");
   const scrollAreaRef = useRef<HTMLDivElement | null>(null);
 
   const syncPreferredName = async () => {
@@ -830,6 +831,7 @@ export function App() {
           query: finalQuery,
           attachments: sentAttachments,
           temperature,
+          preferred_provider: selectedModel || undefined,
         },
         (event, data) => {
           if (event === "token") {
@@ -1806,14 +1808,18 @@ export function App() {
               {/* In-Flight Streaming Message */}
               {isStreaming && (
                 <div className="msg-row assistant">
-                  <div className="assistant-editorial">
-                    <div style={{ whiteSpace: "pre-wrap" }}>
-                      {streamBuffer || (
+                  <div className="msg-avatar fox">
+                    <FoxyLogoMark size={26} />
+                  </div>
+                  <div className="msg-content-col assistant">
+                    <div className="assistant-editorial">
+                      {streamBuffer ? (
+                        <MarkdownMessage content={streamBuffer} />
+                      ) : (
                         <span style={{ color: "var(--text-muted)" }}>
                           Foxy is thinking...
                         </span>
                       )}
-                    </div>
 
                     {streamCitations.length > 0 && (
                       <div className="sources-section">
@@ -1825,6 +1831,7 @@ export function App() {
                         ))}
                       </div>
                     )}
+                    </div>
                   </div>
                 </div>
               )}
@@ -2024,7 +2031,7 @@ export function App() {
                         setPlusMenuOpen(false);
                       }}
                     >
-                      <FileText size={18} color="var(--fox-primary)" />
+                      <FileText size={18} color="var(--accent-teal)" />
                       <span>Upload Document (PDF, Word, Text)</span>
                     </button>
 
@@ -2035,7 +2042,7 @@ export function App() {
                         setPlusMenuOpen(false);
                       }}
                     >
-                      <Table size={18} color="var(--accent-yellow)" />
+                      <Table size={18} color="var(--accent-emerald)" />
                       <span>Upload CSV / Excel Table</span>
                     </button>
 
@@ -2046,7 +2053,7 @@ export function App() {
                         setPlusMenuOpen(false);
                       }}
                     >
-                      <ImageIcon size={18} color="var(--accent-pink)" />
+                      <ImageIcon size={18} color="var(--accent-teal)" />
                       <span>Upload Photo / Image</span>
                     </button>
 
@@ -2068,22 +2075,8 @@ export function App() {
                         setPlusMenuOpen(false);
                       }}
                     >
-                      <Code2 size={18} color="var(--accent-purple)" />
+                      <Code2 size={18} color="var(--accent-emerald)" />
                       <span>Upload Codebase / Project</span>
-                    </button>
-
-                    <button
-                      className="plus-action-item"
-                      onClick={() => {
-                        setWebSearchEnabled(!webSearchEnabled);
-                        setPlusMenuOpen(false);
-                      }}
-                    >
-                      <Globe size={18} color="var(--accent-cyan)" />
-                      <span>Live Web Search</span>
-                      <span className="plus-action-badge">
-                        {webSearchEnabled ? "ON" : "OFF"}
-                      </span>
                     </button>
 
                     <button
@@ -2119,6 +2112,33 @@ export function App() {
                   }
                 }}
               />
+
+              {/* Model Switcher (clean text, no box/arrow, locked while generating) */}
+              <select
+                aria-label="Select model"
+                style={{
+                  appearance: "none",
+                  WebkitAppearance: "none",
+                  background: "transparent",
+                  border: "none",
+                  color: "var(--text-secondary)",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  padding: "4px 6px",
+                  cursor: isStreaming ? "not-allowed" : "pointer",
+                  outline: "none",
+                  flexShrink: 0,
+                }}
+                value={selectedModel}
+                disabled={isStreaming}
+                onChange={(e) => setSelectedModel(e.target.value)}
+                title={isStreaming ? "Wait for current response to finish before switching models" : "Switch model"}
+              >
+                <option value="">Smart Route</option>
+                <option value="gemini">Gemini 2.5 Flash (Pro)</option>
+                <option value="ollama">Llama 3.1 8B (Local)</option>
+                <option value="ollama:qwen">Qwen 2.5 7B (Local)</option>
+              </select>
 
               {/* Voice Input Button (Live Wave + Stop-to-Text) */}
               {isRecordingVoice ? (

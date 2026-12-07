@@ -10,15 +10,16 @@ import mimetypes
 import os
 import secrets
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import anyio
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from nexusai import __version__
@@ -1558,6 +1559,338 @@ def create_app(vector_store: Optional[QdrantVectorStore] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="User account not found.")
         user = repo.get_user_by_id(user_id)
         return {"status": "role_updated", "user": user}
+
+    @app.get("/api/account/sessions")
+    def get_account_sessions(
+        request: Request,
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        ua = request.headers.get("user-agent", "Browser Session")
+        device = "Chrome on macOS" if "Chrome" in ua and "Mac" in ua else ua[:48]
+        return {
+            "sessions": [
+                {
+                    "id": "current",
+                    "device": device,
+                    "location": request.client.host if request.client else "localhost",
+                    "current": True,
+                }
+            ]
+        }
+
+    @app.get("/api/plugins/status")
+    def get_plugins_status(
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        user_id = current_user.get("id") or "default_user"
+        integrations = repo.list_user_integrations(user_id)
+        gh = integrations.get("github") or {}
+        gd = integrations.get("gdrive") or {}
+        mcp_cfg = integrations.get("mcp") or {}
+        raw_servers = mcp_cfg.get("servers") or []
+        safe_servers = [
+            {
+                "id": s.get("id"),
+                "name": s.get("name"),
+                "url": s.get("url"),
+                "has_api_key": bool(s.get("api_key")),
+            }
+            for s in raw_servers
+        ]
+        return {
+            "github": bool(gh.get("token")),
+            "github_username": gh.get("username"),
+            "gdrive": bool(gd.get("access_token")),
+            "gdrive_email": gd.get("email"),
+            "mcp": len(safe_servers) > 0,
+            "mcp_servers": safe_servers,
+        }
+
+    @app.post("/api/plugins/github")
+    def connect_github(
+        payload: Dict[str, Any],
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        user_id = current_user.get("id")
+        if not user_id:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        token = str(payload.get("token") or "").strip()
+        if not token:
+            raise HTTPException(status_code=400, detail="GitHub Personal Access Token is required.")
+        req = urllib.request.Request(
+            "https://api.github.com/user",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "NexusAI-Platform",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                gh_user = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"GitHub token verification failed: {exc}") from exc
+
+        username = gh_user.get("login") or "github-user"
+        repo.set_user_integration(user_id, "github", {"token": token, "username": username})
+        return {"status": "connected", "username": username}
+
+    @app.delete("/api/plugins/github")
+    def disconnect_github(
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        user_id = current_user.get("id")
+        if not user_id:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        repo.delete_user_integration(user_id, "github")
+        return {"status": "disconnected"}
+
+    @app.get("/api/plugins/github/oauth/start")
+    def github_oauth_start(
+        token: Optional[str] = Query(default=None),
+        authorization: Optional[str] = Header(default=None),
+    ):
+        client_id = os.getenv("GITHUB_CLIENT_ID", "").strip()
+        if not client_id:
+            raise HTTPException(status_code=400, detail="GITHUB_CLIENT_ID is not configured in .env.")
+        jwt_token = token or (authorization.split(" ", 1)[1] if authorization and authorization.startswith("Bearer ") else "")
+        state = jwt_token or "anonymous"
+        params = urllib.parse.urlencode({
+            "client_id": client_id,
+            "scope": "read:user repo",
+            "state": state,
+        })
+        return RedirectResponse(url=f"https://github.com/login/oauth/authorize?{params}")
+
+    @app.get("/api/plugins/github/oauth/callback")
+    def github_oauth_callback(
+        code: str = Query(...),
+        state: str = Query(default=""),
+    ):
+        client_id = os.getenv("GITHUB_CLIENT_ID", "").strip()
+        client_secret = os.getenv("GITHUB_CLIENT_SECRET", "").strip()
+        if not client_id or not client_secret:
+            raise HTTPException(status_code=400, detail="GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET not configured.")
+        payload = decode_access_token(state) if state and state != "anonymous" else None
+        user_id = (payload or {}).get("sub")
+        if not user_id:
+            raise HTTPException(status_code=401, detail="Invalid OAuth state.")
+
+        token_req = urllib.request.Request(
+            "https://github.com/login/oauth/access_token",
+            data=urllib.parse.urlencode({
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "code": code,
+            }).encode("utf-8"),
+            headers={"Accept": "application/json", "User-Agent": "NexusAI-Platform"},
+            method="POST",
+        )
+        with urllib.request.urlopen(token_req, timeout=8) as resp:
+            token_data = json.loads(resp.read().decode("utf-8"))
+        access_token = token_data.get("access_token")
+        if not access_token:
+            raise HTTPException(status_code=400, detail="GitHub OAuth token exchange failed.")
+
+        user_req = urllib.request.Request(
+            "https://api.github.com/user",
+            headers={"Authorization": f"Bearer {access_token}", "User-Agent": "NexusAI-Platform"},
+        )
+        with urllib.request.urlopen(user_req, timeout=8) as resp:
+            gh_user = json.loads(resp.read().decode("utf-8"))
+        username = gh_user.get("login") or "github-user"
+        repo.set_user_integration(user_id, "github", {"token": access_token, "username": username})
+        return RedirectResponse(url="/account")
+
+    @app.post("/api/plugins/gdrive")
+    def connect_gdrive(
+        payload: Dict[str, Any],
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        user_id = current_user.get("id")
+        if not user_id:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        access_token = str(payload.get("access_token") or "").strip()
+        if not access_token:
+            raise HTTPException(status_code=400, detail="Google Drive OAuth access token is required.")
+        req = urllib.request.Request(
+            "https://www.googleapis.com/oauth2/v2/userinfo",
+            headers={"Authorization": f"Bearer {access_token}", "User-Agent": "NexusAI-Platform"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                gd_user = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Google Drive token verification failed: {exc}") from exc
+
+        email = str(gd_user.get("email") or payload.get("email") or current_user.get("email") or "").strip()
+        repo.set_user_integration(user_id, "gdrive", {"access_token": access_token, "email": email})
+        return {"status": "connected", "email": email}
+
+    @app.delete("/api/plugins/gdrive")
+    def disconnect_gdrive(
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        user_id = current_user.get("id")
+        if not user_id:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        repo.delete_user_integration(user_id, "gdrive")
+        return {"status": "disconnected"}
+
+    @app.post("/api/plugins/mcp")
+    def add_mcp_server(
+        payload: Dict[str, Any],
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        user_id = current_user.get("id")
+        if not user_id:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        name = str(payload.get("name") or "").strip()
+        url = str(payload.get("url") or "").strip()
+        api_key = str(payload.get("api_key") or "").strip()
+        if not name or not url:
+            raise HTTPException(status_code=400, detail="MCP server name and URL are required.")
+        if not (url.startswith("https://") or url.startswith("http://")):
+            raise HTTPException(status_code=400, detail="MCP server URL must start with http:// or https://.")
+        mcp_headers = {
+            "Accept": "text/event-stream, application/json",
+            "User-Agent": "NexusAI-Platform",
+        }
+        if api_key:
+            mcp_headers["Authorization"] = f"Bearer {api_key}"
+        req = urllib.request.Request(url, headers=mcp_headers)
+        try:
+            with urllib.request.urlopen(req, timeout=6):
+                pass
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"MCP server unreachable or unauthorized: {exc}") from exc
+        existing = repo.get_user_integration(user_id, "mcp") or {}
+        servers = list(existing.get("servers") or [])
+        server_entry = {
+            "id": f"mcp_{uuid.uuid4().hex[:10]}",
+            "name": name,
+            "url": url,
+            "api_key": api_key,
+        }
+        servers.append(server_entry)
+        repo.set_user_integration(user_id, "mcp", {"servers": servers})
+        return {
+            "status": "added",
+            "server": {
+                "id": server_entry["id"],
+                "name": server_entry["name"],
+                "url": server_entry["url"],
+                "has_api_key": bool(api_key),
+            },
+        }
+
+    @app.delete("/api/plugins/mcp/{server_id}")
+    def remove_mcp_server(
+        server_id: str,
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        user_id = current_user.get("id")
+        if not user_id:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        existing = repo.get_user_integration(user_id, "mcp") or {}
+        servers = [s for s in (existing.get("servers") or []) if s.get("id") != server_id]
+        repo.set_user_integration(user_id, "mcp", {"servers": servers})
+        return {"status": "removed", "id": server_id}
+
+    @app.get("/api/usage")
+    def get_user_usage(
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        user_id = current_user.get("id") or "default_user"
+        role = (current_user.get("role") or "free").lower()
+        convs = repo.list_conversations(user_id=user_id)
+        used = sum(max(0, int(c.get("message_count") or 0) // 2) for c in convs)
+        limit = 50 if role == "free" else 5000
+        return {"used": used, "limit": limit, "tier": role}
+
+    @app.post("/api/account/upgrade")
+    def upgrade_to_pro(
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        user_id = current_user.get("id")
+        if not user_id:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        updated = repo.update_user_role(user_id, "pro")
+        return {"status": "upgraded", "tier": "pro", "user": updated}
+
+    @app.post("/api/account/avatar")
+    def update_account_avatar(
+        payload: Dict[str, Any],
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        user_id = current_user.get("id")
+        if not user_id:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        avatar_url = str(payload.get("avatar_url") or "").strip()
+        if not avatar_url:
+            raise HTTPException(status_code=400, detail="avatar_url is required.")
+        repo.set_user_integration(user_id, "profile_avatar", {"avatar_url": avatar_url})
+        return {"status": "updated", "avatar_url": avatar_url}
+
+    @app.post("/api/account/email")
+    def change_account_email(
+        payload: Dict[str, Any],
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        user_id = current_user.get("id")
+        if not user_id:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        new_email = str(payload.get("new_email") or "").strip().lower()
+        otp = str(payload.get("otp") or "").strip()
+        if not new_email or "@" not in new_email:
+            raise HTTPException(status_code=400, detail="Valid new_email is required.")
+        record = _otp_store.get(new_email)
+        if not record or record.get("code") != otp or time.time() > float(record.get("expires_at", 0)):
+            raise HTTPException(status_code=400, detail="Invalid or expired email verification OTP.")
+        _otp_store.pop(new_email, None)
+        repo.update_user_email(user_id, new_email)
+        return {"status": "updated", "email": new_email}
+
+    @app.post("/api/account/password")
+    def change_account_password(
+        payload: Dict[str, Any],
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        user_id = current_user.get("id")
+        email = str(current_user.get("email") or "").strip().lower()
+        if not user_id or not email:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        new_password = str(payload.get("new_password") or "")
+        otp = str(payload.get("otp") or "").strip()
+        if len(new_password) < 8:
+            raise HTTPException(status_code=400, detail="Password must be at least 8 characters.")
+        record = _otp_store.get(email)
+        if not record or record.get("code") != otp or time.time() > float(record.get("expires_at", 0)):
+            raise HTTPException(status_code=400, detail="Invalid or expired email verification OTP.")
+        _otp_store.pop(email, None)
+        repo.update_user_password(user_id, new_password)
+        return {"status": "updated"}
+
+    @app.get("/api/account/export")
+    def export_account_data(
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        user_id = current_user.get("id") or "default_user"
+        convs = repo.list_conversations(user_id=user_id)
+        return {
+            "user": {"id": user_id, "email": current_user.get("email"), "role": current_user.get("role")},
+            "conversations": convs,
+        }
+
+    @app.delete("/api/account/conversations")
+    def clear_account_conversations(
+        current_user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        user_id = current_user.get("id")
+        if not user_id:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        deleted = repo.delete_all_conversations(user_id)
+        return {"status": "cleared", "deleted": deleted}
 
     @app.get("/api/memory/profile")
     def get_memory_profile(

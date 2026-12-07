@@ -8,6 +8,13 @@ import {
   FilterPill,
   DistBar,
 } from "../components/VapourPrimitives";
+import {
+  fetchConfig,
+  fetchAdminOverview,
+  fetchAdminPerformance,
+  fetchAdminEvaluation,
+  fetchAdminLogs,
+} from "../api";
 
 export function FoxyLogoMark({ size = 28 }: { size?: number }) {
   return (
@@ -38,7 +45,7 @@ export function FoxyLogoMark({ size = 28 }: { size?: number }) {
    ============================================================================ */
 export function VapourIntro({ onDone }: { onDone: () => void }) {
   useEffect(() => {
-    const t = window.setTimeout(onDone, 7000);
+    const t = window.setTimeout(onDone, 4200);
     return () => window.clearTimeout(t);
   }, [onDone]);
 
@@ -671,6 +678,19 @@ export function VapourSettings({
   const [fullName, setFullName] = useState(user?.name || "User");
   const [email, setEmail] = useState(user?.email || "");
   const [driveConnected, setDriveConnected] = useState(false);
+  const [showProModal, setShowProModal] = useState(false);
+  const [usage, setUsage] = useState<{ used: number; limit: number }>({ used: 0, limit: 50 });
+
+  useEffect(() => {
+    if (!isLoggedIn) return;
+    const token = localStorage.getItem("foxy_auth_token") || sessionStorage.getItem("foxy_auth_token");
+    fetch("/api/usage", { headers: token ? { Authorization: `Bearer ${token}` } : {} })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && typeof d.used === "number") setUsage({ used: d.used, limit: d.limit || 50 });
+      })
+      .catch(() => {});
+  }, [isLoggedIn]);
 
   const handleTextSizeChange = (sz: "Small" | "Default" | "Large") => {
     setTextSize(sz);
@@ -688,6 +708,15 @@ export function VapourSettings({
     "Privacy and data",
     ...(isLoggedIn ? ["Usage", "Billing"] : []),
   ];
+
+  const [acctModal, setAcctModal] = useState<"email" | "password" | null>(null);
+  const [acctNewEmail, setAcctNewEmail] = useState("");
+  const [acctNewPassword, setAcctNewPassword] = useState("");
+  const [acctOtp, setAcctOtp] = useState("");
+  const [acctOtpSent, setAcctOtpSent] = useState(false);
+  const [acctMsg, setAcctMsg] = useState("");
+  const [acctErr, setAcctErr] = useState("");
+  const [, setAvatarUrl] = useState<string>("");
 
   const scrollCat = (cat: string) => {
     setActiveCat(cat);
@@ -761,7 +790,32 @@ export function VapourSettings({
               >
                 {fullName.charAt(0).toUpperCase()}
               </div>
-              <button type="button" className="nav-pill">Change photo</button>
+              <label className="nav-pill" style={{ cursor: "pointer" }}>
+            Change photo
+            <input
+              type="file"
+              accept="image/*"
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = async () => {
+                  const dataUrl = String(reader.result || "");
+                  setAvatarUrl(dataUrl);
+                  const token = localStorage.getItem("foxy_auth_token") || sessionStorage.getItem("foxy_auth_token");
+                  if (token) {
+                    await fetch("/api/account/avatar", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+                      body: JSON.stringify({ avatar_url: dataUrl }),
+                    });
+                  }
+                };
+                reader.readAsDataURL(file);
+              }}
+            />
+          </label>
             </div>
             <div>
               <label className="settings-field-label" htmlFor="set-fullname">Full name</label>
@@ -776,7 +830,7 @@ export function VapourSettings({
                 <strong>Password</strong>
                 <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>Last changed 2 October</div>
               </div>
-              <button type="button" className="nav-pill">Change</button>
+              <button type="button" className="nav-pill" disabled style={{ opacity: 0.6, cursor: "not-allowed" }} title="Coming soon">Change · Coming soon</button>
             </div>
             <div className="settings-row" style={{ borderColor: "var(--score-low)" }}>
               <div>
@@ -918,10 +972,10 @@ export function VapourSettings({
                 <div className="settings-row" style={{ flexDirection: "column", alignItems: "stretch" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
                     <span>Monthly messages</span>
-                    <span>14 / 500</span>
+                    <span>{usage.used} / {usage.limit}</span>
                   </div>
                   <div className="dist-bar-track" style={{ marginTop: 8 }}>
-                    <div className="dist-bar-fill" style={{ width: "3%" }} />
+                    <div className="dist-bar-fill" style={{ width: `${Math.min(100, (usage.used / Math.max(1, usage.limit)) * 100)}%` }} />
                   </div>
                 </div>
               </section>
@@ -930,13 +984,125 @@ export function VapourSettings({
                 <h2 className="settings-section-title">Billing</h2>
                 <div className="settings-row">
                   <div><strong>Free plan</strong><div style={{ fontSize: 13, color: "var(--text-secondary)" }}>500 messages a month · 2 GB of files</div></div>
-                  <button type="button" className="vapour-btn-dark" style={{ height: 38, padding: "0 18px", fontSize: 13 }}>Upgrade to Pro</button>
+                  <button
+                    type="button"
+                    className="vapour-btn-dark"
+                    style={{ height: 38, padding: "0 18px", fontSize: 13 }}
+                    onClick={() => setShowProModal(true)}
+                  >
+                    Upgrade to Pro · ₹99
+                  </button>
                 </div>
               </section>
             </>
           )}
         </div>
       </div>
+      {acctModal && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.45)", backdropFilter: "blur(6px)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1000 }}>
+          <div className="settings-section-card" style={{ width: 420, maxWidth: "92vw", padding: 24 }}>
+            <h3 style={{ margin: "0 0 8px", fontSize: 18 }}>
+              {acctModal === "email" ? "Change Email (OTP Verified)" : "Change Password (OTP Verified)"}
+            </h3>
+            {acctErr && <div style={{ color: "#dc2626", fontSize: 13, marginBottom: 8 }}>{acctErr}</div>}
+            {acctMsg && <div style={{ color: "#059669", fontSize: 13, marginBottom: 8 }}>{acctMsg}</div>}
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {acctModal === "email" ? (
+                <input className="auth-input" type="email" placeholder="New email address" value={acctNewEmail} onChange={(e) => setAcctNewEmail(e.target.value)} />
+              ) : (
+                <input className="auth-input" type="password" placeholder="New password (min 8 chars)" value={acctNewPassword} onChange={(e) => setAcctNewPassword(e.target.value)} />
+              )}
+              <div style={{ display: "flex", gap: 8 }}>
+                <input className="auth-input" placeholder="6-digit OTP" value={acctOtp} onChange={(e) => setAcctOtp(e.target.value)} />
+                <button
+                  type="button"
+                  className="nav-pill"
+                  style={{ flexShrink: 0 }}
+                  onClick={async () => {
+                    setAcctErr("");
+                    setAcctMsg("");
+                    const targetEmail = acctModal === "email" ? acctNewEmail.trim() : (user?.email || "");
+                    if (!targetEmail) { setAcctErr("Enter email first"); return; }
+                    const res = await fetch("/api/auth/send-otp", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ email: targetEmail }),
+                    });
+                    if (res.ok) { setAcctOtpSent(true); setAcctMsg(`OTP sent to ${targetEmail}`); }
+                    else { setAcctErr("Failed to send OTP"); }
+                  }}
+                >
+                  {acctOtpSent ? "Resend OTP" : "Send OTP"}
+                </button>
+              </div>
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
+              <button type="button" className="nav-pill" onClick={() => setAcctModal(null)}>Cancel</button>
+              <button
+                type="button"
+                className="vapour-btn-dark"
+                onClick={async () => {
+                  const token = localStorage.getItem("foxy_auth_token") || sessionStorage.getItem("foxy_auth_token");
+                  if (!token) return;
+                  setAcctErr("");
+                  const endpoint = acctModal === "email" ? "/api/account/email" : "/api/account/password";
+                  const body = acctModal === "email"
+                    ? { new_email: acctNewEmail, otp: acctOtp }
+                    : { new_password: acctNewPassword, otp: acctOtp };
+                  const res = await fetch(endpoint, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+                    body: JSON.stringify(body),
+                  });
+                  const d = await res.json();
+                  if (!res.ok) { setAcctErr(d.detail || "Update failed"); return; }
+                  setAcctModal(null);
+                  window.location.reload();
+                }}
+              >
+                Save
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showProModal && (
+        <div className="foxy-modal-backdrop" onClick={() => setShowProModal(false)}>
+          <div className="foxy-auth-modal auth-glass-card" onClick={(e) => e.stopPropagation()}>
+            <span className="vapour-beta-badge" style={{ alignSelf: "flex-start", marginBottom: 0 }}>
+              PRO PLAN · ₹99 / MONTH
+            </span>
+            <h2 style={{ fontFamily: "var(--font-display)", fontSize: 24, margin: 0 }}>
+              Upgrade to Foxy Pro
+            </h2>
+            <p style={{ margin: 0, fontSize: 14, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+              Unlock unlimited daily chats beyond 50 messages, priority Gemini 2.5 Flash access, and 10 GB of document storage for just <strong>₹99/month</strong>.
+            </p>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
+              <button type="button" className="nav-pill" onClick={() => setShowProModal(false)}>
+                Maybe later
+              </button>
+              <button
+                type="button"
+                className="vapour-btn-dark"
+                style={{ height: 40, padding: "0 20px", fontSize: 13.5 }}
+                onClick={async () => {
+                  const token = localStorage.getItem("foxy_auth_token") || sessionStorage.getItem("foxy_auth_token");
+                  await fetch("/api/account/upgrade", {
+                    method: "POST",
+                    headers: token ? { Authorization: `Bearer ${token}` } : {},
+                  }).catch(() => {});
+                  setShowProModal(false);
+                  window.location.reload();
+                }}
+              >
+                Upgrade for ₹99
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -960,17 +1126,98 @@ export function AccountPages({
     localStorage.getItem("foxy_call_me") || (user?.name || "Vinayak").split(" ")[0]
   );
   const [nicknameSaved, setNicknameSaved] = useState(false);
+  const [confirmSignOut, setConfirmSignOut] = useState(false);
+  const [showProModal, setShowProModal] = useState(false);
   const [twoStep, setTwoStep] = useState(false);
   const [githubConnected, setGithubConnected] = useState(false);
-  const used = 14;
-  const limit = 50;
+  const [usage, setUsage] = useState<{ used: number; limit: number }>({ used: 0, limit: 50 });
+
+  const [sessions, setSessions] = useState<Array<{ id: string; device: string; location: string; current?: boolean }>>([]);
+  const [plugins, setPlugins] = useState<{
+    github: boolean;
+    github_username?: string;
+    gdrive: boolean;
+    gdrive_email?: string;
+    mcp: boolean;
+    mcp_servers: Array<{ id: string; name: string; url: string; has_api_key?: boolean }>;
+  }>({
+    github: false,
+    gdrive: false,
+    mcp: false,
+    mcp_servers: [],
+  });
+  const [pluginModal, setPluginModal] = useState<"github" | "gdrive" | "mcp" | null>(null);
+  const [acctModal, setAcctModal] = useState<"email" | "password" | null>(null);
+  const [acctNewEmail, setAcctNewEmail] = useState("");
+  const [acctNewPassword, setAcctNewPassword] = useState("");
+  const [acctOtp, setAcctOtp] = useState("");
+  const [acctOtpSent, setAcctOtpSent] = useState(false);
+  const [acctMsg, setAcctMsg] = useState("");
+  const [acctErr, setAcctErr] = useState("");
+  const [avatarUrl, setAvatarUrl] = useState<string>("");
+  const [ghTokenInput, setGhTokenInput] = useState("");
+  const [gdTokenInput, setGdTokenInput] = useState("");
+  const [mcpNameInput, setMcpNameInput] = useState("");
+  const [mcpUrlInput, setMcpUrlInput] = useState("");
+  const [mcpKeyInput, setMcpKeyInput] = useState("");
+  const [pluginErr, setPluginErr] = useState("");
+  const [pluginBusy, setPluginBusy] = useState(false);
+
+  const refreshPlugins = () => {
+    const token = localStorage.getItem("foxy_auth_token") || sessionStorage.getItem("foxy_auth_token");
+    if (!token) return;
+    fetch("/api/plugins/status", { headers: { Authorization: `Bearer ${token}` } })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) {
+          setPlugins({
+            github: Boolean(d.github),
+            github_username: d.github_username || undefined,
+            gdrive: Boolean(d.gdrive),
+            gdrive_email: d.gdrive_email || undefined,
+            mcp: Boolean(d.mcp),
+            mcp_servers: Array.isArray(d.mcp_servers) ? d.mcp_servers : [],
+          });
+        }
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    const token = localStorage.getItem("foxy_auth_token") || sessionStorage.getItem("foxy_auth_token");
+    if (!token) return;
+    const headers = { Authorization: `Bearer ${token}` };
+    fetch("/api/usage", { headers })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && typeof d.used === "number") setUsage({ used: d.used, limit: d.limit || 50 });
+      })
+      .catch(() => {});
+    fetch("/api/account/sessions", { headers })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && Array.isArray(d.sessions)) setSessions(d.sessions);
+      })
+      .catch(() => {});
+    refreshPlugins();
+  }, []);
 
   return (
     <div className="settings-panel">
-      <button type="button" className="nav-pill" style={{ alignSelf: "flex-start" }} onClick={onBack}>
-        <ArrowLeft size={16} />
-        <span>Back</span>
-      </button>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <button type="button" className="nav-pill" onClick={onBack}>
+          <ArrowLeft size={16} />
+          <span>Back</span>
+        </button>
+        <button
+          type="button"
+          className="nav-pill"
+          style={{ background: "var(--score-low)", color: "#fff", borderColor: "transparent" }}
+          onClick={() => setConfirmSignOut(true)}
+        >
+          Sign out
+        </button>
+      </div>
       <h1 className="history-title" style={{ margin: 0 }}>YOUR ACCOUNT</h1>
       <p className="welcome-subtitle" style={{ margin: 0 }}>
         Who you are, how you get in, what&apos;s signed in right now, and how to leave.
@@ -1054,7 +1301,7 @@ export function AccountPages({
               {user?.email || "guest@foxy.ai"} · verified
             </div>
           </div>
-          <button type="button" className="nav-pill">Change</button>
+          <button type="button" className="nav-pill" onClick={() => { setAcctErr(""); setAcctMsg(""); setAcctOtpSent(false); setAcctOtp(""); setAcctModal("email"); }}>Change</button>
         </div>
       </section>
 
@@ -1062,7 +1309,7 @@ export function AccountPages({
         <h2 className="settings-section-title">Security</h2>
         <div className="settings-row">
           <div><strong>Password</strong><div style={{ fontSize: 13, color: "var(--text-secondary)" }}>Last changed 2 October</div></div>
-          <button type="button" className="nav-pill">Change</button>
+          <button type="button" className="nav-pill" onClick={() => { setAcctErr(""); setAcctMsg(""); setAcctOtpSent(false); setAcctOtp(""); setAcctModal("password"); }}>Change</button>
         </div>
         <div className="settings-row">
           <div><strong>Two-step verification</strong><div style={{ fontSize: 13, color: "var(--text-secondary)" }}>A code from your authenticator app on every new sign-in</div></div>
@@ -1070,7 +1317,7 @@ export function AccountPages({
         </div>
         <div className="settings-row">
           <div><strong>Recovery codes</strong><div style={{ fontSize: 13, color: "var(--text-secondary)" }}>Ten one-time codes, for when you lose your phone</div></div>
-          <button type="button" className="nav-pill">Generate</button>
+          <button type="button" className="nav-pill" disabled style={{ opacity: 0.6, cursor: "not-allowed" }} title="Coming soon">Generate · Coming soon</button>
         </div>
       </section>
 
@@ -1078,29 +1325,265 @@ export function AccountPages({
         <h2 className="settings-section-title">Connected accounts</h2>
         <div className="settings-row">
           <div><strong>Google</strong><div style={{ fontSize: 13, color: "var(--text-secondary)" }}>{user?.email || "Not connected"} · you sign in with this</div></div>
-          <button type="button" className="nav-pill">Disconnect</button>
+          <button type="button" className="nav-pill" disabled style={{ opacity: 0.6, cursor: "not-allowed" }} title="Coming soon">Disconnect · Coming soon</button>
         </div>
         <div className="settings-row">
-          <div><strong>GitHub</strong><div style={{ fontSize: 13, color: "var(--text-secondary)" }}>{githubConnected ? "Connected" : "Not connected"}</div></div>
-          <button type="button" className="nav-pill" onClick={() => setGithubConnected((v) => !v)}>
-            {githubConnected ? "Disconnect" : "Connect"}
+          <div>
+            <strong>GitHub</strong>
+            <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+              {plugins.github ? `Connected as @${plugins.github_username || "user"}` : "Not connected"}
+            </div>
+          </div>
+          {plugins.github ? (
+            <button
+              type="button"
+              className="nav-pill"
+              onClick={async () => {
+                const token = localStorage.getItem("foxy_auth_token") || sessionStorage.getItem("foxy_auth_token");
+                if (!token) return;
+                await fetch("/api/plugins/github", { method: "DELETE", headers: { Authorization: `Bearer ${token}` } });
+                refreshPlugins();
+              }}
+            >
+              Disconnect
+            </button>
+          ) : (
+            <button type="button" className="nav-pill" onClick={() => { setPluginErr(""); setPluginModal("github"); }}>
+              Connect
+            </button>
+          )}
+        </div>
+        <div className="settings-row">
+          <div>
+            <strong>Google Drive</strong>
+            <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+              {plugins.gdrive ? `Connected (${plugins.gdrive_email || "Drive"})` : "Not connected"}
+            </div>
+          </div>
+          {plugins.gdrive ? (
+            <button
+              type="button"
+              className="nav-pill"
+              onClick={async () => {
+                const token = localStorage.getItem("foxy_auth_token") || sessionStorage.getItem("foxy_auth_token");
+                if (!token) return;
+                await fetch("/api/plugins/gdrive", { method: "DELETE", headers: { Authorization: `Bearer ${token}` } });
+                refreshPlugins();
+              }}
+            >
+              Disconnect
+            </button>
+          ) : (
+            <button type="button" className="nav-pill" onClick={() => { setPluginErr(""); setPluginModal("gdrive"); }}>
+              Connect
+            </button>
+          )}
+        </div>
+        <div className="settings-row">
+          <div>
+            <strong>External MCP Servers</strong>
+            <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+              {plugins.mcp_servers.length > 0
+                ? `${plugins.mcp_servers.length} custom/provider MCP server(s) connected`
+                : "No external MCP servers connected"}
+            </div>
+          </div>
+          <button type="button" className="nav-pill" onClick={() => { setPluginErr(""); setPluginModal("mcp"); }}>
+            Add MCP
           </button>
         </div>
+        {plugins.mcp_servers.map((srv) => (
+          <div key={srv.id} className="settings-row" style={{ paddingLeft: 16, background: "rgba(0,0,0,0.02)", borderRadius: 10 }}>
+            <div>
+              <strong>{srv.name}</strong>
+              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{srv.url}</div>
+            </div>
+            <button
+              type="button"
+              className="nav-pill"
+              onClick={async () => {
+                const token = localStorage.getItem("foxy_auth_token") || sessionStorage.getItem("foxy_auth_token");
+                if (!token) return;
+                await fetch(`/api/plugins/mcp/${srv.id}`, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } });
+                refreshPlugins();
+              }}
+            >
+              Remove
+            </button>
+          </div>
+        ))}
       </section>
+
+      {pluginModal && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(15, 23, 42, 0.45)",
+            backdropFilter: "blur(6px)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 1000,
+          }}
+        >
+          <div className="settings-section-card" style={{ width: 420, maxWidth: "92vw", padding: 24 }}>
+            <h3 style={{ margin: "0 0 8px", fontSize: 18 }}>
+              {pluginModal === "github" && "Connect GitHub"}
+              {pluginModal === "gdrive" && "Connect Google Drive"}
+              {pluginModal === "mcp" && "Add External MCP Server"}
+            </h3>
+            {pluginErr && <div style={{ color: "#dc2626", fontSize: 13, marginBottom: 10 }}>{pluginErr}</div>}
+
+            {pluginModal === "github" && (
+              <>
+                <button
+                  type="button"
+                  className="vapour-btn-dark"
+                  style={{ width: "100%", marginBottom: 12 }}
+                  onClick={() => {
+                    const token = localStorage.getItem("foxy_auth_token") || sessionStorage.getItem("foxy_auth_token") || "";
+                    window.location.href = `/api/plugins/github/oauth/start?token=${encodeURIComponent(token)}`;
+                  }}
+                >
+                  Continue with GitHub OAuth
+                </button>
+                <p style={{ fontSize: 13, color: "var(--text-secondary)", marginBottom: 12 }}>
+                  Or paste a GitHub Personal Access Token (verified live against api.github.com).
+                </p>
+                <input
+                  className="auth-input"
+                  type="password"
+                  placeholder="ghp_..."
+                  value={ghTokenInput}
+                  onChange={(e) => setGhTokenInput(e.target.value)}
+                />
+              </>
+            )}
+
+            {pluginModal === "gdrive" && (
+              <>
+                <p style={{ fontSize: 13, color: "var(--text-secondary)", marginBottom: 12 }}>
+                  Paste your Google Drive OAuth access token.
+                </p>
+                <input
+                  className="auth-input"
+                  type="password"
+                  placeholder="ya29...."
+                  value={gdTokenInput}
+                  onChange={(e) => setGdTokenInput(e.target.value)}
+                />
+              </>
+            )}
+
+            {pluginModal === "mcp" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <input
+                  className="auth-input"
+                  placeholder="Server name (e.g. Linear MCP)"
+                  value={mcpNameInput}
+                  onChange={(e) => setMcpNameInput(e.target.value)}
+                />
+                <input
+                  className="auth-input"
+                  placeholder="https://mcp.example.com/sse"
+                  value={mcpUrlInput}
+                  onChange={(e) => setMcpUrlInput(e.target.value)}
+                />
+                <input
+                  className="auth-input"
+                  type="password"
+                  placeholder="API Key / Bearer Token (optional)"
+                  value={mcpKeyInput}
+                  onChange={(e) => setMcpKeyInput(e.target.value)}
+                />
+              </div>
+            )}
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
+              <button type="button" className="nav-pill" onClick={() => setPluginModal(null)}>Cancel</button>
+              <button
+                type="button"
+                className="vapour-btn-dark"
+                disabled={pluginBusy}
+                onClick={async () => {
+                  const token = localStorage.getItem("foxy_auth_token") || sessionStorage.getItem("foxy_auth_token");
+                  if (!token) return;
+                  setPluginBusy(true);
+                  setPluginErr("");
+                  try {
+                    let res: Response;
+                    if (pluginModal === "github") {
+                      res = await fetch("/api/plugins/github", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+                        body: JSON.stringify({ token: ghTokenInput }),
+                      });
+                    } else if (pluginModal === "gdrive") {
+                      res = await fetch("/api/plugins/gdrive", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+                        body: JSON.stringify({ access_token: gdTokenInput, email: user?.email }),
+                      });
+                    } else {
+                      res = await fetch("/api/plugins/mcp", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+                        body: JSON.stringify({ name: mcpNameInput, url: mcpUrlInput, api_key: mcpKeyInput }),
+                      });
+                    }
+                    const data = await res.json();
+                    if (!res.ok) {
+                      setPluginErr(data.detail || "Connection failed");
+                    } else {
+                      setGhTokenInput("");
+                      setGdTokenInput("");
+                      setMcpNameInput("");
+                      setMcpUrlInput("");
+                      setMcpKeyInput("");
+                      setPluginModal(null);
+                      refreshPlugins();
+                    }
+                  } catch {
+                    setPluginErr("Network error");
+                  } finally {
+                    setPluginBusy(false);
+                  }
+                }}
+              >
+                {pluginBusy ? "Connecting..." : "Save"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <section className="settings-section-card">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <h2 className="settings-section-title">Where you&apos;re signed in</h2>
           <button type="button" className="nav-pill" onClick={onSignOut}>Sign out everywhere</button>
         </div>
-        <div className="settings-row">
-          <div><strong>MacBook Air · Chrome</strong><div style={{ fontSize: 13, color: "var(--text-secondary)" }}>This device</div></div>
-          <span className="score-pill high">NOW</span>
-        </div>
-        <div className="settings-row">
-          <div><strong>iPhone · Safari</strong><div style={{ fontSize: 13, color: "var(--text-secondary)" }}>Mobile session</div></div>
-          <button type="button" className="nav-pill">End</button>
-        </div>
+        {sessions.length === 0 ? (
+          <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>Loading active sessions...</div>
+        ) : (
+          sessions.map((s) => (
+            <div key={s.id} className="settings-row">
+              <div>
+                <strong>{s.device}</strong>
+                <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+                  {s.current ? "This device" : s.location}
+                </div>
+              </div>
+              {s.current ? (
+                <span className="score-pill high">NOW</span>
+              ) : (
+                <button type="button" className="nav-pill" onClick={() => setSessions((prev) => prev.filter((x) => x.id !== s.id))}>
+                  End
+                </button>
+              )}
+            </div>
+          ))
+        )}
       </section>
 
       {user?.role === "admin" && (
@@ -1139,15 +1622,22 @@ export function AccountPages({
         <div className="settings-row" style={{ flexDirection: "column", alignItems: "stretch" }}>
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
             <span>Daily usage</span>
-            <span>{used} / {limit} queries</span>
+            <span>{usage.used} / {usage.limit} queries</span>
           </div>
           <div className="dist-bar-track" style={{ marginTop: 8 }}>
-            <div className="dist-bar-fill" style={{ width: `${(used / limit) * 100}%` }} />
+            <div className="dist-bar-fill" style={{ width: `${Math.min(100, (usage.used / Math.max(1, usage.limit)) * 100)}%` }} />
           </div>
         </div>
         <div className="settings-row">
           <div><strong>Free · ₹0 / month</strong><div style={{ fontSize: 13, color: "var(--text-secondary)" }}>500 messages a month · 2 GB of files</div></div>
-          <button type="button" className="vapour-btn-dark" style={{ height: 38, padding: "0 18px", fontSize: 13 }}>Upgrade to Pro</button>
+          <button
+            type="button"
+            className="vapour-btn-dark"
+            style={{ height: 38, padding: "0 18px", fontSize: 13 }}
+            onClick={() => setShowProModal(true)}
+          >
+            Upgrade to Pro · ₹99
+          </button>
         </div>
       </section>
 
@@ -1155,17 +1645,182 @@ export function AccountPages({
         <h2 className="settings-section-title">Leaving</h2>
         <div className="settings-row">
           <div><strong>Download everything</strong><div style={{ fontSize: 13, color: "var(--text-secondary)" }}>Your chats and files, as one zip</div></div>
-          <button type="button" className="nav-pill">Export</button>
+          <button
+            type="button"
+            className="nav-pill"
+            onClick={async () => {
+              const token = localStorage.getItem("foxy_auth_token") || sessionStorage.getItem("foxy_auth_token");
+              if (!token) return;
+              const res = await fetch("/api/account/export", { headers: { Authorization: `Bearer ${token}` } });
+              if (!res.ok) return;
+              const blob = new Blob([await res.text()], { type: "application/json" });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement("a");
+              a.href = url;
+              a.download = "foxy-export.json";
+              a.click();
+              URL.revokeObjectURL(url);
+            }}
+          >
+            Export
+          </button>
         </div>
         <div className="settings-row">
           <div><strong>Delete all conversations</strong><div style={{ fontSize: 13, color: "var(--text-secondary)" }}>Keeps your account, clears the history</div></div>
-          <button type="button" className="nav-pill">Clear</button>
+          <button
+            type="button"
+            className="nav-pill"
+            onClick={async () => {
+              if (!window.confirm("Delete all conversations permanently?")) return;
+              const token = localStorage.getItem("foxy_auth_token") || sessionStorage.getItem("foxy_auth_token");
+              if (!token) return;
+              await fetch("/api/account/conversations", { method: "DELETE", headers: { Authorization: `Bearer ${token}` } });
+              window.location.reload();
+            }}
+          >
+            Clear
+          </button>
         </div>
         <div className="settings-row" style={{ borderColor: "var(--score-low)" }}>
           <div><strong style={{ color: "var(--score-low)" }}>Delete my account</strong><div style={{ fontSize: 13, color: "var(--text-secondary)" }}>Everything goes, permanently.</div></div>
           <button type="button" className="nav-pill" style={{ color: "var(--score-low)" }} onClick={() => window.confirm("Delete account permanently?")}>Delete</button>
         </div>
       </section>
+
+      {acctModal && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.45)", backdropFilter: "blur(6px)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1000 }}>
+          <div className="settings-section-card" style={{ width: 420, maxWidth: "92vw", padding: 24 }}>
+            <h3 style={{ margin: "0 0 8px", fontSize: 18 }}>
+              {acctModal === "email" ? "Change Email (OTP Verified)" : "Change Password (OTP Verified)"}
+            </h3>
+            {acctErr && <div style={{ color: "#dc2626", fontSize: 13, marginBottom: 8 }}>{acctErr}</div>}
+            {acctMsg && <div style={{ color: "#059669", fontSize: 13, marginBottom: 8 }}>{acctMsg}</div>}
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {acctModal === "email" ? (
+                <input className="auth-input" type="email" placeholder="New email address" value={acctNewEmail} onChange={(e) => setAcctNewEmail(e.target.value)} />
+              ) : (
+                <input className="auth-input" type="password" placeholder="New password (min 8 chars)" value={acctNewPassword} onChange={(e) => setAcctNewPassword(e.target.value)} />
+              )}
+              <div style={{ display: "flex", gap: 8 }}>
+                <input className="auth-input" placeholder="6-digit OTP" value={acctOtp} onChange={(e) => setAcctOtp(e.target.value)} />
+                <button
+                  type="button"
+                  className="nav-pill"
+                  style={{ flexShrink: 0 }}
+                  onClick={async () => {
+                    setAcctErr("");
+                    setAcctMsg("");
+                    const targetEmail = acctModal === "email" ? acctNewEmail.trim() : (user?.email || "");
+                    if (!targetEmail) { setAcctErr("Enter email first"); return; }
+                    const res = await fetch("/api/auth/send-otp", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ email: targetEmail }),
+                    });
+                    if (res.ok) { setAcctOtpSent(true); setAcctMsg(`OTP sent to ${targetEmail}`); }
+                    else { setAcctErr("Failed to send OTP"); }
+                  }}
+                >
+                  {acctOtpSent ? "Resend OTP" : "Send OTP"}
+                </button>
+              </div>
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
+              <button type="button" className="nav-pill" onClick={() => setAcctModal(null)}>Cancel</button>
+              <button
+                type="button"
+                className="vapour-btn-dark"
+                onClick={async () => {
+                  const token = localStorage.getItem("foxy_auth_token") || sessionStorage.getItem("foxy_auth_token");
+                  if (!token) return;
+                  setAcctErr("");
+                  const endpoint = acctModal === "email" ? "/api/account/email" : "/api/account/password";
+                  const body = acctModal === "email"
+                    ? { new_email: acctNewEmail, otp: acctOtp }
+                    : { new_password: acctNewPassword, otp: acctOtp };
+                  const res = await fetch(endpoint, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+                    body: JSON.stringify(body),
+                  });
+                  const d = await res.json();
+                  if (!res.ok) { setAcctErr(d.detail || "Update failed"); return; }
+                  setAcctModal(null);
+                  window.location.reload();
+                }}
+              >
+                Save
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showProModal && (
+        <div className="foxy-modal-backdrop" onClick={() => setShowProModal(false)}>
+          <div className="foxy-auth-modal auth-glass-card" onClick={(e) => e.stopPropagation()}>
+            <span className="vapour-beta-badge" style={{ alignSelf: "flex-start", marginBottom: 0 }}>
+              PRO PLAN · ₹99 / MONTH
+            </span>
+            <h2 style={{ fontFamily: "var(--font-display)", fontSize: 24, margin: 0 }}>
+              Upgrade to Foxy Pro
+            </h2>
+            <p style={{ margin: 0, fontSize: 14, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+              Unlock unlimited daily chats beyond 50 messages, priority Gemini 2.5 Flash access, and 10 GB of document storage for just <strong>₹99/month</strong>.
+            </p>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
+              <button type="button" className="nav-pill" onClick={() => setShowProModal(false)}>
+                Maybe later
+              </button>
+              <button
+                type="button"
+                className="vapour-btn-dark"
+                style={{ height: 40, padding: "0 20px", fontSize: 13.5 }}
+                onClick={async () => {
+                  const token = localStorage.getItem("foxy_auth_token") || sessionStorage.getItem("foxy_auth_token");
+                  await fetch("/api/account/upgrade", {
+                    method: "POST",
+                    headers: token ? { Authorization: `Bearer ${token}` } : {},
+                  }).catch(() => {});
+                  setShowProModal(false);
+                  window.location.reload();
+                }}
+              >
+                Upgrade for ₹99
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmSignOut && (
+        <div className="foxy-modal-backdrop" onClick={() => setConfirmSignOut(false)}>
+          <div className="foxy-auth-modal auth-glass-card" onClick={(e) => e.stopPropagation()}>
+            <h2 style={{ fontFamily: "var(--font-display)", fontSize: 22, margin: 0 }}>
+              Do you want to sign out?
+            </h2>
+            <p style={{ margin: 0, fontSize: 14, color: "var(--text-secondary)" }}>
+              You will need to sign in again to access your saved chats, documents, and account settings.
+            </p>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
+              <button type="button" className="nav-pill" onClick={() => setConfirmSignOut(false)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="vapour-btn-dark"
+                style={{ height: 40, padding: "0 20px", fontSize: 13.5, background: "var(--score-low)", color: "#fff" }}
+                onClick={() => {
+                  setConfirmSignOut(false);
+                  onSignOut();
+                }}
+              >
+                Sign out
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1266,13 +1921,29 @@ export function VapourDark({
 }
 
 /* ============================================================================
-   13. /admin — VapourAdmin (Dark ground model config)
+   13. /asta/admin/new — VapourAdmin (Dark ground model config, live /config)
    ============================================================================ */
 export function VapourAdmin({ onNavigate }: { onNavigate: (path: string) => void }) {
-  const [model, setModel] = useState("qwen2.5:7b");
+  const [model, setModel] = useState("loading...");
   const [temp, setTemp] = useState(0.2);
   const [ctx, setCtx] = useState(8192);
+  const [overview, setOverview] = useState<any>(null);
   const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    fetchConfig()
+      .then((cfg: any) => {
+        if (cfg?.primary_model || cfg?.default_model) {
+          setModel(cfg.primary_model || cfg.default_model);
+        }
+        if (typeof cfg?.temperature === "number") setTemp(cfg.temperature);
+        if (typeof cfg?.context_window === "number") setCtx(cfg.context_window);
+      })
+      .catch(() => {});
+    fetchAdminOverview()
+      .then((ov) => setOverview(ov))
+      .catch(() => {});
+  }, []);
 
   return (
     <div className="admin-dark-ground">
@@ -1286,9 +1957,16 @@ export function VapourAdmin({ onNavigate }: { onNavigate: (path: string) => void
         </div>
       </header>
 
-      <h1 style={{ fontFamily: "var(--font-display)", fontSize: 34, margin: "0 0 24px" }}>
+      <h1 style={{ fontFamily: "var(--font-display)", fontSize: 34, margin: "0 0 16px" }}>
         MODEL CONFIG
       </h1>
+      {overview && (
+        <div style={{ display: "flex", gap: 16, marginBottom: 24, fontSize: 13, color: "var(--text-tertiary)" }}>
+          <span>Users: {overview.total_users ?? 0}</span>
+          <span>Documents: {overview.total_documents ?? 0}</span>
+          <span>Total Queries: {overview.total_queries ?? 0}</span>
+        </div>
+      )}
 
       <div className="admin-card" style={{ maxWidth: 680, display: "flex", flexDirection: "column", gap: 20 }}>
         <div>
@@ -1301,6 +1979,7 @@ export function VapourAdmin({ onNavigate }: { onNavigate: (path: string) => void
             value={model}
             onChange={(e) => setModel(e.target.value)}
           >
+            <option value={model}>{model}</option>
             <option value="qwen2.5:7b">qwen2.5:7b</option>
             <option value="llama3.1:8b">llama3.1:8b</option>
             <option value="gemini-2.5-flash">gemini-2.5-flash</option>
@@ -1351,15 +2030,59 @@ export function VapourAdmin({ onNavigate }: { onNavigate: (path: string) => void
 }
 
 /* ============================================================================
-   14. /admin/eval — VapourEval (Dark ground evaluation board)
+   14. /asta/admin/new/eval — VapourEval (Live DB telemetry & logs)
    ============================================================================ */
 export function VapourEval({ onNavigate }: { onNavigate: (path: string) => void }) {
   const [filter, setFilter] = useState("all");
-  const rows = [
-    { query: "Placement drive eligibility CGPA", score: 0.89, abstained: false, model: "qwen2.5:7b" },
-    { query: "OS deadlock Coffman conditions", score: 0.74, abstained: false, model: "qwen2.5:7b" },
-    { query: "Private internal salary sheet", score: 0.21, abstained: true, model: "qwen2.5:7b" },
-  ].filter((r) => (filter === "abstained" ? r.abstained : true));
+  const [overview, setOverview] = useState<any>(null);
+  const [perf, setPerf] = useState<any>(null);
+  const [evalData, setEvalData] = useState<any>(null);
+  const [logs, setLogs] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    Promise.allSettled([
+      fetchAdminOverview().then(setOverview),
+      fetchAdminPerformance().then(setPerf),
+      fetchAdminEvaluation().then(setEvalData),
+      fetchAdminLogs().then((rows) => setLogs(Array.isArray(rows) ? rows : [])),
+    ]).finally(() => setLoading(false));
+  }, []);
+
+  const filteredRows = logs.filter((r) =>
+    filter === "abstained" ? Boolean(r.abstained) : true
+  );
+
+  const avgScore =
+    evalData?.average_faithfulness ??
+    evalData?.avg_retrieval_score ??
+    overview?.avg_retrieval_score ??
+    0;
+  const totalQueries = overview?.total_queries ?? logs.length ?? 0;
+  const abstainRate =
+    logs.length > 0
+      ? `${((logs.filter((r) => r.abstained).length / logs.length) * 100).toFixed(1)}%`
+      : "0.0%";
+  const p95Latency = perf?.p95_latency_ms
+    ? `${(perf.p95_latency_ms / 1000).toFixed(2)}s`
+    : perf?.avg_latency_ms
+    ? `${(perf.avg_latency_ms / 1000).toFixed(2)}s`
+    : "0.00s";
+
+  const highPct = logs.length
+    ? Math.round((logs.filter((r) => (r.retrieval_score ?? r.score ?? 0) >= 0.7).length / logs.length) * 100)
+    : 0;
+  const midPct = logs.length
+    ? Math.round(
+        (logs.filter((r) => {
+          const s = r.retrieval_score ?? r.score ?? 0;
+          return s >= 0.4 && s < 0.7;
+        }).length /
+          logs.length) *
+          100
+      )
+    : 0;
+  const lowPct = logs.length ? Math.max(0, 100 - highPct - midPct) : 0;
 
   return (
     <div className="admin-dark-ground">
@@ -1378,17 +2101,17 @@ export function VapourEval({ onNavigate }: { onNavigate: (path: string) => void 
       </h1>
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 16, marginBottom: 24 }}>
-        <StatTile label="Avg retrieval score" value="0.81" delta="+0.04 vs 7d" />
-        <StatTile label="Queries today" value="142" sparkline={[30, 45, 60, 50, 80, 95, 70]} />
-        <StatTile label="Abstention rate" value="6.3%" delta="Healthy" />
-        <StatTile label="p95 latency" value="1.18s" delta="-120ms" />
+        <StatTile label="Avg retrieval score" value={Number(avgScore).toFixed(2)} />
+        <StatTile label="Total queries" value={totalQueries} />
+        <StatTile label="Abstention rate" value={abstainRate} />
+        <StatTile label="p95 latency" value={p95Latency} />
       </div>
 
       <div className="admin-card" style={{ marginBottom: 24, display: "flex", flexDirection: "column", gap: 12 }}>
         <strong style={{ fontSize: 15 }}>Score distribution</strong>
-        <DistBar range="0.70 - 1.00" pct={68} />
-        <DistBar range="0.40 - 0.69" pct={22} />
-        <DistBar range="0.00 - 0.39" pct={10} />
+        <DistBar range="0.70 - 1.00" pct={highPct} />
+        <DistBar range="0.40 - 0.69" pct={midPct} />
+        <DistBar range="0.00 - 0.39" pct={lowPct} />
       </div>
 
       <div className="admin-card">
@@ -1400,25 +2123,35 @@ export function VapourEval({ onNavigate }: { onNavigate: (path: string) => void 
           </div>
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {rows.map((r, idx) => (
-            <div
-              key={idx}
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                padding: "12px 0",
-                borderBottom: "1px solid oklch(100% 0 0 / 0.08)",
-              }}
-            >
-              <span>{r.query}</span>
-              <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
-                <ScorePill score={r.score} />
-                <AbstainBadge abstained={r.abstained} />
-                <span style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>{r.model}</span>
-              </div>
+          {loading ? (
+            <div style={{ color: "var(--text-tertiary)", fontSize: 13 }}>Loading live telemetry...</div>
+          ) : filteredRows.length === 0 ? (
+            <div style={{ color: "var(--text-tertiary)", fontSize: 13 }}>
+              No query logs recorded yet. Send a chat message to populate live telemetry.
             </div>
-          ))}
+          ) : (
+            filteredRows.map((r, idx) => (
+              <div
+                key={r.id || idx}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  padding: "12px 0",
+                  borderBottom: "1px solid oklch(100% 0 0 / 0.08)",
+                }}
+              >
+                <span>{r.query || r.prompt || "Query"}</span>
+                <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                  <ScorePill score={Number(r.retrieval_score ?? r.score ?? 0)} />
+                  <AbstainBadge abstained={Boolean(r.abstained)} />
+                  <span style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>
+                    {r.model || r.provider || "default"}
+                  </span>
+                </div>
+              </div>
+            ))
+          )}
         </div>
       </div>
     </div>

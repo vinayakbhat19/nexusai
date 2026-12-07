@@ -266,6 +266,17 @@ class ConversationRepository:
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_eval_scores_created ON eval_scores(created_at DESC)")
 
+            # Per-user external integrations (GitHub, Google Drive, Custom MCP servers)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS user_integrations (
+                    user_id TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (user_id, provider)
+                )
+            """)
+
     # -------------------------------------------------------------------------
     # User Account Management
     # -------------------------------------------------------------------------
@@ -611,6 +622,97 @@ class ConversationRepository:
                 (user_id,),
             )
             return [dict(r) for r in cursor.fetchall()]
+
+    # -------------------------------------------------------------------------
+    # Per-User External Integrations (GitHub, Google Drive, Custom MCP)
+    # -------------------------------------------------------------------------
+
+    def set_user_integration(self, user_id: str, provider: str, config: Dict[str, Any]) -> None:
+        """Persist or update an external integration config for a user."""
+        now = _utc_now_iso()
+        conn = self._get_connection()
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO user_integrations (user_id, provider, config_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id, provider) DO UPDATE SET
+                    config_json = excluded.config_json,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, provider, json.dumps(config), now),
+            )
+
+    def get_user_integration(self, user_id: str, provider: str) -> Optional[Dict[str, Any]]:
+        """Retrieve a user's integration config for a provider, if connected."""
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT config_json, updated_at FROM user_integrations WHERE user_id = ? AND provider = ?",
+                (user_id, provider),
+            ).fetchone()
+        if not row:
+            return None
+        data = json.loads(row["config_json"] or "{}")
+        data["updated_at"] = row["updated_at"]
+        return data
+
+    def delete_user_integration(self, user_id: str, provider: str) -> bool:
+        """Disconnect a user's integration for a provider."""
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "DELETE FROM user_integrations WHERE user_id = ? AND provider = ?",
+                (user_id, provider),
+            )
+            return cur.rowcount > 0
+
+    def list_user_integrations(self, user_id: str) -> Dict[str, Any]:
+        """Return all external integrations for a user keyed by provider."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT provider, config_json, updated_at FROM user_integrations WHERE user_id = ?",
+                (user_id,),
+            ).fetchall()
+        result: Dict[str, Any] = {}
+        for r in rows:
+            data = json.loads(r["config_json"] or "{}")
+            data["updated_at"] = r["updated_at"]
+            result[r["provider"]] = data
+        return result
+
+    def delete_all_conversations(self, user_id: str) -> int:
+        """Delete all conversations and messages for a user."""
+        conn = self._get_connection()
+        with conn:
+            conn.execute(
+                "DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id,),
+            )
+            cur = conn.execute("DELETE FROM conversations WHERE user_id = ?", (user_id,))
+            return cur.rowcount
+
+    def update_user_email(self, user_id: str, new_email: str) -> bool:
+        """Update a user's email address."""
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "UPDATE users SET email = ? WHERE id = ?",
+                (new_email.strip().lower(), user_id),
+            )
+            return cur.rowcount > 0
+
+    def update_user_password(self, user_id: str, new_password: str) -> bool:
+        """Update a user's hashed password."""
+        from nexusai.auth.security import hash_password
+
+        pw_hash = hash_password(new_password)
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (pw_hash, user_id),
+            )
+            return cur.rowcount > 0
 
     def get_user_document_association(self, user_id: str, document_id: str) -> Optional[Dict[str, Any]]:
         """Verify user authorization for a document ID."""
@@ -1004,6 +1106,97 @@ class ConversationRepository:
             return [dict(r) for r in cursor.fetchall()]
 
     # -------------------------------------------------------------------------
+    # Per-User External Integrations (GitHub, Google Drive, Custom MCP)
+    # -------------------------------------------------------------------------
+
+    def set_user_integration(self, user_id: str, provider: str, config: Dict[str, Any]) -> None:
+        """Persist or update an external integration config for a user."""
+        now = _utc_now_iso()
+        conn = self._get_connection()
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO user_integrations (user_id, provider, config_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id, provider) DO UPDATE SET
+                    config_json = excluded.config_json,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, provider, json.dumps(config), now),
+            )
+
+    def get_user_integration(self, user_id: str, provider: str) -> Optional[Dict[str, Any]]:
+        """Retrieve a user's integration config for a provider, if connected."""
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT config_json, updated_at FROM user_integrations WHERE user_id = ? AND provider = ?",
+                (user_id, provider),
+            ).fetchone()
+        if not row:
+            return None
+        data = json.loads(row["config_json"] or "{}")
+        data["updated_at"] = row["updated_at"]
+        return data
+
+    def delete_user_integration(self, user_id: str, provider: str) -> bool:
+        """Disconnect a user's integration for a provider."""
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "DELETE FROM user_integrations WHERE user_id = ? AND provider = ?",
+                (user_id, provider),
+            )
+            return cur.rowcount > 0
+
+    def list_user_integrations(self, user_id: str) -> Dict[str, Any]:
+        """Return all external integrations for a user keyed by provider."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT provider, config_json, updated_at FROM user_integrations WHERE user_id = ?",
+                (user_id,),
+            ).fetchall()
+        result: Dict[str, Any] = {}
+        for r in rows:
+            data = json.loads(r["config_json"] or "{}")
+            data["updated_at"] = r["updated_at"]
+            result[r["provider"]] = data
+        return result
+
+    def delete_all_conversations(self, user_id: str) -> int:
+        """Delete all conversations and messages for a user."""
+        conn = self._get_connection()
+        with conn:
+            conn.execute(
+                "DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id,),
+            )
+            cur = conn.execute("DELETE FROM conversations WHERE user_id = ?", (user_id,))
+            return cur.rowcount
+
+    def update_user_email(self, user_id: str, new_email: str) -> bool:
+        """Update a user's email address."""
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "UPDATE users SET email = ? WHERE id = ?",
+                (new_email.strip().lower(), user_id),
+            )
+            return cur.rowcount > 0
+
+    def update_user_password(self, user_id: str, new_password: str) -> bool:
+        """Update a user's hashed password."""
+        from nexusai.auth.security import hash_password
+
+        pw_hash = hash_password(new_password)
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (pw_hash, user_id),
+            )
+            return cur.rowcount > 0
+
+    # -------------------------------------------------------------------------
     # Developer API Key Management
     # -------------------------------------------------------------------------
 
@@ -1168,6 +1361,97 @@ class ConversationRepository:
             )
             return [dict(r) for r in cursor.fetchall()]
 
+    # -------------------------------------------------------------------------
+    # Per-User External Integrations (GitHub, Google Drive, Custom MCP)
+    # -------------------------------------------------------------------------
+
+    def set_user_integration(self, user_id: str, provider: str, config: Dict[str, Any]) -> None:
+        """Persist or update an external integration config for a user."""
+        now = _utc_now_iso()
+        conn = self._get_connection()
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO user_integrations (user_id, provider, config_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id, provider) DO UPDATE SET
+                    config_json = excluded.config_json,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, provider, json.dumps(config), now),
+            )
+
+    def get_user_integration(self, user_id: str, provider: str) -> Optional[Dict[str, Any]]:
+        """Retrieve a user's integration config for a provider, if connected."""
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT config_json, updated_at FROM user_integrations WHERE user_id = ? AND provider = ?",
+                (user_id, provider),
+            ).fetchone()
+        if not row:
+            return None
+        data = json.loads(row["config_json"] or "{}")
+        data["updated_at"] = row["updated_at"]
+        return data
+
+    def delete_user_integration(self, user_id: str, provider: str) -> bool:
+        """Disconnect a user's integration for a provider."""
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "DELETE FROM user_integrations WHERE user_id = ? AND provider = ?",
+                (user_id, provider),
+            )
+            return cur.rowcount > 0
+
+    def list_user_integrations(self, user_id: str) -> Dict[str, Any]:
+        """Return all external integrations for a user keyed by provider."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT provider, config_json, updated_at FROM user_integrations WHERE user_id = ?",
+                (user_id,),
+            ).fetchall()
+        result: Dict[str, Any] = {}
+        for r in rows:
+            data = json.loads(r["config_json"] or "{}")
+            data["updated_at"] = r["updated_at"]
+            result[r["provider"]] = data
+        return result
+
+    def delete_all_conversations(self, user_id: str) -> int:
+        """Delete all conversations and messages for a user."""
+        conn = self._get_connection()
+        with conn:
+            conn.execute(
+                "DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id,),
+            )
+            cur = conn.execute("DELETE FROM conversations WHERE user_id = ?", (user_id,))
+            return cur.rowcount
+
+    def update_user_email(self, user_id: str, new_email: str) -> bool:
+        """Update a user's email address."""
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "UPDATE users SET email = ? WHERE id = ?",
+                (new_email.strip().lower(), user_id),
+            )
+            return cur.rowcount > 0
+
+    def update_user_password(self, user_id: str, new_password: str) -> bool:
+        """Update a user's hashed password."""
+        from nexusai.auth.security import hash_password
+
+        pw_hash = hash_password(new_password)
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (pw_hash, user_id),
+            )
+            return cur.rowcount > 0
+
     def update_workspace_stats(
         self,
         workspace_id: str,
@@ -1279,6 +1563,97 @@ class ConversationRepository:
                 (workspace_id,),
             )
             return [dict(r) for r in cursor.fetchall()]
+
+    # -------------------------------------------------------------------------
+    # Per-User External Integrations (GitHub, Google Drive, Custom MCP)
+    # -------------------------------------------------------------------------
+
+    def set_user_integration(self, user_id: str, provider: str, config: Dict[str, Any]) -> None:
+        """Persist or update an external integration config for a user."""
+        now = _utc_now_iso()
+        conn = self._get_connection()
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO user_integrations (user_id, provider, config_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id, provider) DO UPDATE SET
+                    config_json = excluded.config_json,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, provider, json.dumps(config), now),
+            )
+
+    def get_user_integration(self, user_id: str, provider: str) -> Optional[Dict[str, Any]]:
+        """Retrieve a user's integration config for a provider, if connected."""
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT config_json, updated_at FROM user_integrations WHERE user_id = ? AND provider = ?",
+                (user_id, provider),
+            ).fetchone()
+        if not row:
+            return None
+        data = json.loads(row["config_json"] or "{}")
+        data["updated_at"] = row["updated_at"]
+        return data
+
+    def delete_user_integration(self, user_id: str, provider: str) -> bool:
+        """Disconnect a user's integration for a provider."""
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "DELETE FROM user_integrations WHERE user_id = ? AND provider = ?",
+                (user_id, provider),
+            )
+            return cur.rowcount > 0
+
+    def list_user_integrations(self, user_id: str) -> Dict[str, Any]:
+        """Return all external integrations for a user keyed by provider."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT provider, config_json, updated_at FROM user_integrations WHERE user_id = ?",
+                (user_id,),
+            ).fetchall()
+        result: Dict[str, Any] = {}
+        for r in rows:
+            data = json.loads(r["config_json"] or "{}")
+            data["updated_at"] = r["updated_at"]
+            result[r["provider"]] = data
+        return result
+
+    def delete_all_conversations(self, user_id: str) -> int:
+        """Delete all conversations and messages for a user."""
+        conn = self._get_connection()
+        with conn:
+            conn.execute(
+                "DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id,),
+            )
+            cur = conn.execute("DELETE FROM conversations WHERE user_id = ?", (user_id,))
+            return cur.rowcount
+
+    def update_user_email(self, user_id: str, new_email: str) -> bool:
+        """Update a user's email address."""
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "UPDATE users SET email = ? WHERE id = ?",
+                (new_email.strip().lower(), user_id),
+            )
+            return cur.rowcount > 0
+
+    def update_user_password(self, user_id: str, new_password: str) -> bool:
+        """Update a user's hashed password."""
+        from nexusai.auth.security import hash_password
+
+        pw_hash = hash_password(new_password)
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (pw_hash, user_id),
+            )
+            return cur.rowcount > 0
 
     def delete_code_files_not_in(self, workspace_id: str, current_paths: List[str]) -> int:
         """Remove indexed files that have been deleted from disk (incremental sync)."""
@@ -1394,6 +1769,97 @@ class ConversationRepository:
                 )
             return [dict(r) for r in cursor.fetchall()]
 
+    # -------------------------------------------------------------------------
+    # Per-User External Integrations (GitHub, Google Drive, Custom MCP)
+    # -------------------------------------------------------------------------
+
+    def set_user_integration(self, user_id: str, provider: str, config: Dict[str, Any]) -> None:
+        """Persist or update an external integration config for a user."""
+        now = _utc_now_iso()
+        conn = self._get_connection()
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO user_integrations (user_id, provider, config_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id, provider) DO UPDATE SET
+                    config_json = excluded.config_json,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, provider, json.dumps(config), now),
+            )
+
+    def get_user_integration(self, user_id: str, provider: str) -> Optional[Dict[str, Any]]:
+        """Retrieve a user's integration config for a provider, if connected."""
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT config_json, updated_at FROM user_integrations WHERE user_id = ? AND provider = ?",
+                (user_id, provider),
+            ).fetchone()
+        if not row:
+            return None
+        data = json.loads(row["config_json"] or "{}")
+        data["updated_at"] = row["updated_at"]
+        return data
+
+    def delete_user_integration(self, user_id: str, provider: str) -> bool:
+        """Disconnect a user's integration for a provider."""
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "DELETE FROM user_integrations WHERE user_id = ? AND provider = ?",
+                (user_id, provider),
+            )
+            return cur.rowcount > 0
+
+    def list_user_integrations(self, user_id: str) -> Dict[str, Any]:
+        """Return all external integrations for a user keyed by provider."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT provider, config_json, updated_at FROM user_integrations WHERE user_id = ?",
+                (user_id,),
+            ).fetchall()
+        result: Dict[str, Any] = {}
+        for r in rows:
+            data = json.loads(r["config_json"] or "{}")
+            data["updated_at"] = r["updated_at"]
+            result[r["provider"]] = data
+        return result
+
+    def delete_all_conversations(self, user_id: str) -> int:
+        """Delete all conversations and messages for a user."""
+        conn = self._get_connection()
+        with conn:
+            conn.execute(
+                "DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id,),
+            )
+            cur = conn.execute("DELETE FROM conversations WHERE user_id = ?", (user_id,))
+            return cur.rowcount
+
+    def update_user_email(self, user_id: str, new_email: str) -> bool:
+        """Update a user's email address."""
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "UPDATE users SET email = ? WHERE id = ?",
+                (new_email.strip().lower(), user_id),
+            )
+            return cur.rowcount > 0
+
+    def update_user_password(self, user_id: str, new_password: str) -> bool:
+        """Update a user's hashed password."""
+        from nexusai.auth.security import hash_password
+
+        pw_hash = hash_password(new_password)
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (pw_hash, user_id),
+            )
+            return cur.rowcount > 0
+
     def update_patch_status(self, patch_id: str, user_id: str, status: str) -> bool:
         """Update patch status (e.g. 'approved', 'rejected', 'applied')."""
         now = _utc_now_iso() if status == "applied" else None
@@ -1475,6 +1941,97 @@ class ConversationRepository:
                 (limit,),
             )
             return [dict(r) for r in cursor.fetchall()]
+
+    # -------------------------------------------------------------------------
+    # Per-User External Integrations (GitHub, Google Drive, Custom MCP)
+    # -------------------------------------------------------------------------
+
+    def set_user_integration(self, user_id: str, provider: str, config: Dict[str, Any]) -> None:
+        """Persist or update an external integration config for a user."""
+        now = _utc_now_iso()
+        conn = self._get_connection()
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO user_integrations (user_id, provider, config_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id, provider) DO UPDATE SET
+                    config_json = excluded.config_json,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, provider, json.dumps(config), now),
+            )
+
+    def get_user_integration(self, user_id: str, provider: str) -> Optional[Dict[str, Any]]:
+        """Retrieve a user's integration config for a provider, if connected."""
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT config_json, updated_at FROM user_integrations WHERE user_id = ? AND provider = ?",
+                (user_id, provider),
+            ).fetchone()
+        if not row:
+            return None
+        data = json.loads(row["config_json"] or "{}")
+        data["updated_at"] = row["updated_at"]
+        return data
+
+    def delete_user_integration(self, user_id: str, provider: str) -> bool:
+        """Disconnect a user's integration for a provider."""
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "DELETE FROM user_integrations WHERE user_id = ? AND provider = ?",
+                (user_id, provider),
+            )
+            return cur.rowcount > 0
+
+    def list_user_integrations(self, user_id: str) -> Dict[str, Any]:
+        """Return all external integrations for a user keyed by provider."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT provider, config_json, updated_at FROM user_integrations WHERE user_id = ?",
+                (user_id,),
+            ).fetchall()
+        result: Dict[str, Any] = {}
+        for r in rows:
+            data = json.loads(r["config_json"] or "{}")
+            data["updated_at"] = r["updated_at"]
+            result[r["provider"]] = data
+        return result
+
+    def delete_all_conversations(self, user_id: str) -> int:
+        """Delete all conversations and messages for a user."""
+        conn = self._get_connection()
+        with conn:
+            conn.execute(
+                "DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id,),
+            )
+            cur = conn.execute("DELETE FROM conversations WHERE user_id = ?", (user_id,))
+            return cur.rowcount
+
+    def update_user_email(self, user_id: str, new_email: str) -> bool:
+        """Update a user's email address."""
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "UPDATE users SET email = ? WHERE id = ?",
+                (new_email.strip().lower(), user_id),
+            )
+            return cur.rowcount > 0
+
+    def update_user_password(self, user_id: str, new_password: str) -> bool:
+        """Update a user's hashed password."""
+        from nexusai.auth.security import hash_password
+
+        pw_hash = hash_password(new_password)
+        conn = self._get_connection()
+        with conn:
+            cur = conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (pw_hash, user_id),
+            )
+            return cur.rowcount > 0
 
 
 def get_repository() -> ConversationRepository:

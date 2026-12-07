@@ -85,3 +85,10 @@ def test_guest_limit_text_size_and_role_settings():
     assert 'data-text-size="small"' in css and 'data-text-size="large"' in css
     assert "foxy_guest_msgs" in app
     assert "isAdmin" in pages and "isLoggedIn" in pages
+
+
+def test_admin_eval_uses_live_api():
+    pages = (FRONTEND_SRC / "pages" / "VapourPages.tsx").read_text(encoding="utf-8")
+    assert "fetchAdminOverview" in pages, "VapourEval must fetch live overview"
+    assert "fetchAdminLogs" in pages, "VapourEval must fetch live query logs"
+    assert "Private internal salary sheet" not in pages, "Remove hardcoded sample eval rows"
